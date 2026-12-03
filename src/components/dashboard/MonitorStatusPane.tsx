@@ -172,14 +172,18 @@ export const MonitorStatusPane: React.FC<MonitorStatusPaneProps> = ({
           {effectiveTargetCode && (
             <span
               className={`mini-badge ${
-                isWinLocaleMatched
+                winLocale.readError
+                  ? 'warn-badge'
+                  : isWinLocaleMatched
                   ? 'connected'
                   : config.defaultCountryCode
                   ? 'warn-badge'
                   : 'neutral'
               }`}
             >
-              {isWinLocaleMatched
+              {winLocale.readError
+                ? '系统时区/区域读取异常'
+                : isWinLocaleMatched
                 ? '已与目标地区一致'
                 : config.defaultCountryCode
                 ? '与保护地区不一致'

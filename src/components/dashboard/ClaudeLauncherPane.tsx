@@ -388,11 +388,17 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
               <div className="step-main-line">
                 <CountryFlag code={winLocale.regionCode} size="sm" />
                 <strong>
-                  {winLocale.regionName} ({winLocale.regionCode})
+                  {winLocale.regionCode
+                    ? `${winLocale.regionName} (${winLocale.regionCode})`
+                    : winLocale.regionName}
                 </strong>
               </div>
               <small>
-                {claudeState.winRegionMatched ? '与代理一致' : '与代理不符'}
+                {winLocale.readError
+                  ? '读取异常，正在复核'
+                  : claudeState.winRegionMatched
+                  ? '与代理一致'
+                  : '与代理不符'}
               </small>
             </div>
           </div>
@@ -415,7 +421,11 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
                 {winLocale.timeZoneDisplayName}
               </strong>
               <small>
-                {claudeState.winTimeZoneMatched ? '与代理一致' : '与代理不符'}
+                {winLocale.readError
+                  ? '读取异常，正在复核'
+                  : claudeState.winTimeZoneMatched
+                  ? '与代理一致'
+                  : '与代理不符'}
               </small>
             </div>
           </div>

@@ -6,7 +6,10 @@ import {
   isValidIpAddress,
   normalizeIpAddress,
 } from '../../src/shared/probeValidation';
-import { isWindowsLocaleMatchingCountry } from '../../src/shared/timezones';
+import {
+  isWindowsLocaleMatchingCountry,
+  isWindowsLocaleReadable,
+} from '../../src/shared/timezones';
 import {
   BUILTIN_TRACE_ENDPOINTS,
   probeAndVerifyClaudeExitConsensus,
@@ -476,6 +479,7 @@ export class ClaudeNodeProbeRunner {
                 this.cb.getSessionInitialIp() === null &&
                 canRecordSessionBaseline &&
                 normalizedTraceIp &&
+                isWindowsLocaleReadable(winLocale) &&
                 isWindowsLocaleMatchingCountry(
                   winLocale.timeZoneId,
                   winLocale.regionCode,

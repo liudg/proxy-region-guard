@@ -58,6 +58,7 @@ export interface WindowsLocaleState {
   timeZoneDisplayName: string;  // 例如 "(UTC+08:00) 北京，重庆，香港特别行政区，乌鲁木齐"
   regionCode: string;           // 例如 "CN", "US"
   regionName: string;           // 例如 "中国", "美国"
+  readError?: string | null;    // 最近一次系统时区/区域读取失败原因（正常时为空）
 }
 
 export interface ClashProxyNodeOption {

@@ -237,7 +237,7 @@ export const AlertPopup: React.FC = () => {
             <div className="compare-box actual danger">
               <span className="compare-label">当前系统时区/区域</span>
               <div className="compare-region-main">
-                <CountryFlag code={payload.sysRegionCode || 'CN'} size="md" />
+                <CountryFlag code={payload.sysRegionCode || null} size="md" />
                 <div className="compare-region-text">
                   <strong>{payload.sysRegionName || '未知'}</strong>
                   <small title={payload.sysTimeZoneDisplay}>

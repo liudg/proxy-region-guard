@@ -12,7 +12,10 @@ import {
   getTargetServiceVerificationError,
   normalizeIpAddress,
 } from '../../src/shared/probeValidation';
-import { isWindowsLocaleMatchingCountry } from '../../src/shared/timezones';
+import {
+  isWindowsLocaleMatchingCountry,
+  isWindowsLocaleReadable,
+} from '../../src/shared/timezones';
 import { getLaunchedClaudePort } from '../system';
 import {
   ClaudeSafetyCheck,
@@ -77,6 +80,7 @@ export function hasConfirmedClaudeProbeViolation(
   }
   if (
     hasSessionBaseline &&
+    isWindowsLocaleReadable(input.winLocale) &&
     isValidIsoCountryCode(probe.claudeTraceCountryCode) &&
     !isWindowsLocaleMatchingCountry(
       input.winLocale.timeZoneId,
@@ -158,6 +162,10 @@ export function evaluateClaudeLocalSafety(
     };
   }
 
+  if (!isWindowsLocaleReadable(winLocale)) {
+    return null;
+  }
+
   const confirmedClaudeCountry =
     nodeProbe &&
     !isProbeRegionMismatched(nodeProbe) &&
@@ -209,6 +217,7 @@ export function evaluateClaudeFullSafety(
   const {
     cfg,
     kernel,
+    winLocale,
     running,
     authorizedSession,
     sessionInitialIp,
@@ -227,6 +236,16 @@ export function evaluateClaudeFullSafety(
       sessionInitialIp,
     });
     if (probeCheck) return probeCheck;
+  }
+
+  if (!isWindowsLocaleReadable(winLocale)) {
+    return {
+      safe: false,
+      reason: `系统时区/区域校验暂不可用：${
+        winLocale.readError || '尚未获取到有效的系统时区或区域'
+      }`,
+      alertType: 'verification-unavailable',
+    };
   }
 
   if (cfg.selectedClashNode && kernel.verificationError) {
@@ -364,12 +383,15 @@ export function buildClaudeRuntimeStateSnapshot(
       : null;
   const proxyCountryName = proxyCountryCode ? nodeProbe?.countryName || null : null;
 
-  const winRegionMatched = proxyCountryCode
-    ? winLocale.regionCode.toUpperCase() === proxyCountryCode
-    : false;
-  const winTimeZoneMatched = proxyCountryCode
-    ? isWindowsLocaleMatchingCountry(winLocale.timeZoneId, proxyCountryCode, proxyCountryCode)
-    : false;
+  const winLocaleReadable = isWindowsLocaleReadable(winLocale);
+  const winRegionMatched =
+    winLocaleReadable && proxyCountryCode
+      ? winLocale.regionCode.toUpperCase() === proxyCountryCode
+      : false;
+  const winTimeZoneMatched =
+    winLocaleReadable && proxyCountryCode
+      ? isWindowsLocaleMatchingCountry(winLocale.timeZoneId, proxyCountryCode, proxyCountryCode)
+      : false;
 
   const verificationError = getTargetServiceVerificationError(nodeProbe);
   const normalizedClaudeTraceIp = normalizeIpAddress(nodeProbe?.claudeTraceIp);
@@ -403,6 +425,10 @@ export function buildClaudeRuntimeStateSnapshot(
     launchBlockReason = `地区校验未通过：${verificationError}`;
   } else if (unexpectedIpv6Exit) {
     launchBlockReason = `已开启强制仅走 IPv4 出站，但远端节点访问 Claude 仍返回 IPv6 (${normalizedClaudeTraceIp})，请更换节点或关闭该开关`;
+  } else if (!winLocaleReadable) {
+    launchBlockReason = `无法读取系统时区或区域：${
+      winLocale.readError || '请稍后重试或检查系统区域设置'
+    }`;
   } else if (!winRegionMatched) {
     launchBlockReason = `系统区域（${winLocale.regionName}）与节点地区（${proxyCountryName}）不一致`;
   } else if (!winTimeZoneMatched) {

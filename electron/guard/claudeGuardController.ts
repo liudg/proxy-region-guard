@@ -6,13 +6,16 @@ import {
   ProbeResult,
 } from '../../src/shared/types';
 import { normalizeIpAddress } from '../../src/shared/probeValidation';
+import { isWindowsLocaleReadable } from '../../src/shared/timezones';
 import {
   assertProcessesStopped,
   CLAUDE_DESKTOP_PROCESS_PATTERNS,
   countRunningClaudeProcesses,
+  createUnreadableWindowsLocaleState,
   detectClaudeInstallation,
   markClaudeLaunchedByGuard,
   ProcessKillReport,
+  readWindowsLocaleState,
   terminateClaudeProcessesSync,
 } from '../system';
 import { CLAUDE_MAX_RUNTIME_POLL_SEC } from '../probe';
@@ -108,7 +111,13 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
           };
           signal.addEventListener('abort', onAbort, { once: true });
           try {
-            await this.probeNodeNow('Claude 运行期后台复核');
+            await this.refreshWinLocaleForRecovery(signal);
+            if (this.ctx.isStopped() || signal.aborted || !this.running) return;
+            if (this.ctx.configStore.get().selectedClashNode) {
+              await this.probeNodeNow('Claude 运行期后台复核');
+            } else {
+              await this.enforceRunningSafety('Claude 运行期后台复核');
+            }
           } finally {
             signal.removeEventListener('abort', onAbort);
           }
@@ -132,6 +141,36 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       this.runningPids = claudeNow.pids;
       this.fastCheckTicks = 0;
     });
+  }
+
+  private async refreshWinLocaleForRecovery(signal: AbortSignal): Promise<void> {
+    if (
+      this.ctx.isStopped() ||
+      signal.aborted ||
+      this.ctx.isSyncingLocale() ||
+      isWindowsLocaleReadable(this.ctx.getWinLocale())
+    ) {
+      return;
+    }
+    try {
+      const fresh = await readWindowsLocaleState({ signal });
+      if (this.ctx.isStopped() || signal.aborted || this.ctx.isSyncingLocale()) return;
+      this.ctx.setWinLocale(fresh);
+      this.ctx.logs.add(
+        'info',
+        `系统区域/时区读取已恢复：${fresh.regionName} (${fresh.regionCode}) · ${fresh.timeZoneDisplayName}`
+      );
+      this.ctx.emitState();
+    } catch (err) {
+      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      if (this.ctx.isStopped() || this.ctx.isSyncingLocale()) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      this.ctx.setWinLocale(
+        createUnreadableWindowsLocaleState(detail, this.ctx.getWinLocale())
+      );
+    }
   }
 
   private getPolicySnapshotInput(
@@ -649,6 +688,14 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       const kernel = this.ctx.privateProxies.channels.claude.getState();
       if (cfg.selectedClashNode && kernel.verificationError) {
         this.recordVerificationFailure(kernel.verificationError);
+      }
+      const winLocale = this.ctx.getWinLocale();
+      if (!isWindowsLocaleReadable(winLocale)) {
+        this.recordVerificationFailure(
+          `系统时区/区域校验暂不可用：${
+            winLocale.readError || '尚未获取到有效的系统时区或区域'
+          }`
+        );
       }
       return false;
     }

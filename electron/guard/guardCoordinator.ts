@@ -11,15 +11,12 @@ import {
   UpdateStateSnapshot,
   WindowsLocaleState,
 } from '../../src/shared/types';
-import {
-  DEFAULT_CHINA_REGION_CODE,
-  DEFAULT_CHINA_TIMEZONE_ID,
-} from '../../src/shared/timezones';
 import { ClashMonitor } from '../clash';
 import { PrivateProxyService } from '../kernel';
 import {
   ConfigStore,
   countRunningClaudeProcesses,
+  createUnreadableWindowsLocaleState,
   detectAntigravityInstallation,
   detectClaudeInstallation,
   GeoIpService,
@@ -56,10 +53,11 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   public readonly localeSync: LocaleSyncController;
 
   public winLocale: WindowsLocaleState = {
-    timeZoneId: DEFAULT_CHINA_TIMEZONE_ID,
-    timeZoneDisplayName: '(UTC+08:00) 北京，重庆，香港特别行政区，乌鲁木齐',
-    regionCode: DEFAULT_CHINA_REGION_CODE,
-    regionName: '中国',
+    timeZoneId: '',
+    timeZoneDisplayName: '读取中...',
+    regionCode: '',
+    regionName: '读取中...',
+    readError: '尚未读取系统时区与区域',
   };
 
   private started = false;
@@ -331,10 +329,20 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     this.stopped = false;
     this.started = true;
     let cfg = this.configStore.get();
+    const readInitialLocaleSafe = async (): Promise<WindowsLocaleState> => {
+      try {
+        return await readWindowsLocaleState();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.logs.add('warn', `启动初期读取系统时区/区域失败，将自动后台重试：${detail}`);
+        return createUnreadableWindowsLocaleState(detail, null);
+      }
+    };
+
     const [sys, initialLocale, claudeInstall, claudeProc, agInstall, agProc] =
       await Promise.all([
         this.getSystemProxyFresh(true),
-        readWindowsLocaleState(),
+        readInitialLocaleSafe(),
         detectClaudeInstallation(cfg.claudeExePath),
         countRunningClaudeProcesses(),
         detectAntigravityInstallation(cfg.antigravityExePath),

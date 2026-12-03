@@ -48,6 +48,10 @@ export {
 } from './systemProxy';
 
 export {
+  type WindowsLocaleReadOptions,
+  parseRegSzValue,
+  parseWindowsGeoRegionCode,
+  createUnreadableWindowsLocaleState,
   readWindowsLocaleState,
   applyWindowsTimeZoneAndRegion,
   queryExactExitIanaTimeZone,

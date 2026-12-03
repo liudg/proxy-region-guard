@@ -7,7 +7,10 @@ import {
   normalizeIsoCountryCode,
 } from '../../src/shared/countries';
 import { normalizeIpAddress } from '../../src/shared/probeValidation';
-import { isWindowsLocaleMatchingCountry } from '../../src/shared/timezones';
+import {
+  isWindowsLocaleMatchingCountry,
+  isWindowsLocaleReadable,
+} from '../../src/shared/timezones';
 import { TraceEndpoint } from '../clash/transportHosts';
 import { GeoIpService } from '../system/geoipService';
 import {
@@ -374,7 +377,11 @@ export async function probeAndVerifyClaudeExitConsensus(options: {
     countryCode: string | null | undefined
   ): boolean => {
     const session = getSession();
-    if (!session.hasSessionBaseline || !isValidIsoCountryCode(countryCode)) {
+    if (
+      !session.hasSessionBaseline ||
+      !isWindowsLocaleReadable(session.winLocale) ||
+      !isValidIsoCountryCode(countryCode)
+    ) {
       return false;
     }
     return !isWindowsLocaleMatchingCountry(

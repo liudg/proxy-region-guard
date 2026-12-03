@@ -1,4 +1,4 @@
-import { LocaleSyncResult } from '../../src/shared/types';
+import { LocaleSyncResult, WindowsLocaleState } from '../../src/shared/types';
 import { getCountryNameZh, isValidIsoCountryCode } from '../../src/shared/countries';
 import { getTargetServiceVerificationError } from '../../src/shared/probeValidation';
 import {
@@ -13,6 +13,7 @@ import {
   applyWindowsTimeZoneAndRegion,
   assertProcessesStopped,
   CLAUDE_DESKTOP_PROCESS_PATTERNS,
+  createUnreadableWindowsLocaleState,
   ProcessKillReport,
   queryExactExitIanaTimeZone,
   readWindowsLocaleState,
@@ -194,7 +195,22 @@ export class LocaleSyncController {
     }
 
     const resolved = resolveWindowsTimeZoneForCountry(targetCode, exactIanaTz);
-    const currentLocale = await readWindowsLocaleState();
+    let currentLocale: WindowsLocaleState;
+    try {
+      currentLocale = await readWindowsLocaleState();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.ctx.setWinLocale(
+        createUnreadableWindowsLocaleState(detail, this.ctx.getWinLocale())
+      );
+      const errMsg = `无法读取当前系统时区或区域，已取消同步（${detail}）`;
+      this.ctx.logs.add('warn', errMsg);
+      return {
+        ok: false,
+        message: errMsg,
+        killedProcesses,
+      };
+    }
     if (
       currentLocale.regionCode !== targetCode ||
       currentLocale.timeZoneId !== resolved.windowsTimeZoneId
@@ -209,9 +225,11 @@ export class LocaleSyncController {
       resolved.windowsTimeZoneId,
       targetCode
     );
-    this.ctx.setWinLocale(applyRes.updated);
+    if (applyRes.updated) {
+      this.ctx.setWinLocale(applyRes.updated);
+    }
 
-    if (!applyRes.ok) {
+    if (!applyRes.ok || !applyRes.updated) {
       const errMsg = applyRes.error || '修改系统时区或区域失败';
       this.ctx.logs.add('warn', `一键同步时区/区域失败：${errMsg}`);
       return {
@@ -355,9 +373,11 @@ export class LocaleSyncController {
       DEFAULT_CHINA_TIMEZONE_ID,
       DEFAULT_CHINA_REGION_CODE
     );
-    this.ctx.setWinLocale(applyRes.updated);
+    if (applyRes.updated) {
+      this.ctx.setWinLocale(applyRes.updated);
+    }
 
-    if (!applyRes.ok) {
+    if (!applyRes.ok || !applyRes.updated) {
       const errMsg = applyRes.error || '还原默认时区失败';
       this.ctx.logs.add('warn', `还原默认时区/区域失败：${errMsg}`);
       return {

@@ -26,6 +26,7 @@ import { getTargetServiceVerificationError, isValidIpAddress } from '../src/shar
 import { createStatusTrayIcon } from '../electron/ui';
 import { requestTextViaProxy } from '../electron/net';
 import { validateSnapshots } from './snapshotValidation';
+import { validateWindowsLocaleHandling } from './winLocaleValidation';
 
 assert.ok(process.env.GUARD_TEST_DATA);
 const root = process.env.GUARD_TEST_DATA;
@@ -98,6 +99,7 @@ async function run(): Promise<void> {
     return;
   }
   fs.cpSync(path.resolve('resources/mihomo'), core, { recursive: true });
+  await validateWindowsLocaleHandling(root, core);
   const store = new ConfigStore();
   validateSnapshots(root);
   assert.throws(() => store.update({ dedicatedProxyPort: 27898 }), /不同/);

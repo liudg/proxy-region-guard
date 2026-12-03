@@ -13,6 +13,7 @@ import {
   assertProcessesStopped,
   CLAUDE_DESKTOP_PROCESS_PATTERNS,
   countRunningClaudeProcesses,
+  createUnreadableWindowsLocaleState,
   detectClaudeInstallation,
   markClaudeLaunchedByGuard,
   ProcessKillReport,
@@ -82,7 +83,18 @@ export async function executeAuthorizedClaudeLaunch(
   }
 
   // 3. 实时刷新读取本机最新 Windows 时区/区域，并对 Claude 选定节点发起一次独立真实出口探测
-  host.ctx.setWinLocale(await readWindowsLocaleState());
+  try {
+    host.ctx.setWinLocale(await readWindowsLocaleState());
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    host.ctx.setWinLocale(
+      createUnreadableWindowsLocaleState(detail, host.ctx.getWinLocale())
+    );
+    const msg = `启动被拦截：无法读取系统时区或区域（${detail}）`;
+    host.ctx.logs.add('danger', msg);
+    host.ctx.emitState();
+    return { ok: false, message: msg, state: host.ctx.getSnapshot() };
+  }
   await host.probeNodeNow('Claude 启动前三重安全校验', true);
 
   // 4. 统一复用 buildRuntimeState 校验结果

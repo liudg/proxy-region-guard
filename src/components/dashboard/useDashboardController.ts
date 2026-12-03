@@ -7,6 +7,7 @@ import {
   DEFAULT_CHINA_REGION_CODE,
   DEFAULT_CHINA_TIMEZONE_ID,
   isWindowsLocaleMatchingCountry,
+  isWindowsLocaleReadable,
 } from '../../shared/timezones';
 import {
   ActiveTab,
@@ -794,7 +795,8 @@ export function useDashboardController() {
     config.defaultCountryName || (probeValid ? lastProbe?.countryName : null) || null;
 
   const isWinLocaleMatched = effectiveTargetCode
-    ? isWindowsLocaleMatchingCountry(
+    ? isWindowsLocaleReadable(winLocale) &&
+      isWindowsLocaleMatchingCountry(
         winLocale.timeZoneId,
         winLocale.regionCode,
         effectiveTargetCode
@@ -844,6 +846,7 @@ export function useDashboardController() {
   }[status];
 
   const isAlreadyChinaDefaultLocale =
+    isWindowsLocaleReadable(winLocale) &&
     winLocale.regionCode.toUpperCase() === DEFAULT_CHINA_REGION_CODE &&
     winLocale.timeZoneId.toLowerCase() === DEFAULT_CHINA_TIMEZONE_ID.toLowerCase();
 

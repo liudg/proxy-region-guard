@@ -25,6 +25,15 @@ export {
   PrivateChannelCoordinator,
 } from './privateChannelCoordinator';
 
+export {
+  type ClaudePolicySnapshotInput,
+  type VerifiedRegionSnapshot,
+  hasConfirmedClaudeProbeViolation,
+  evaluateClaudeLocalSafety,
+  evaluateClaudeFullSafety,
+  buildClaudeRuntimeStateSnapshot,
+} from './claudeSafetyPolicy';
+
 export { AntigravityGuardController } from './antigravityGuardController';
 export { ClaudeGuardController } from './claudeGuardController';
 export { RealtimeMonitorController } from './realtimeMonitorController';

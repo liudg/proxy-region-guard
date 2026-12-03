@@ -1,7 +1,19 @@
 import { getCountryNameZh, isValidIsoCountryCode } from './countries';
+import type { WindowsLocaleState } from './types';
 
 export const DEFAULT_CHINA_TIMEZONE_ID = 'China Standard Time';
 export const DEFAULT_CHINA_REGION_CODE = 'CN';
+
+export function isWindowsLocaleReadable(
+  locale: Pick<WindowsLocaleState, 'timeZoneId' | 'regionCode' | 'readError'> | null | undefined
+): boolean {
+  if (!locale || locale.readError) return false;
+  return Boolean(
+    locale.timeZoneId &&
+      locale.timeZoneId.trim() &&
+      isValidIsoCountryCode(locale.regionCode)
+  );
+}
 
 /**
  * 权威 CLDR IANA 时区 -> Windows TimeZone ID 映射表

@@ -3,14 +3,20 @@ import {
   AppStateSnapshot,
   GuardStatus,
   ProbeResult,
+  WindowsLocaleState,
 } from '../../src/shared/types';
 import { getCountryNameZh, isValidIsoCountryCode } from '../../src/shared/countries';
-import { isWindowsLocaleMatchingCountry } from '../../src/shared/timezones';
+import {
+  isWindowsLocaleMatchingCountry,
+  isWindowsLocaleReadable,
+} from '../../src/shared/timezones';
 import { formatHostForUrl } from '../net';
 import {
+  createUnreadableWindowsLocaleState,
   getNetworkInterfaceFingerprint,
   readWindowsLocaleState,
   SystemProxyState,
+  WindowsLocaleReadOptions,
 } from '../system';
 import { probeOnceViaChannel, simplifyNetworkError } from '../probe';
 import { buildRecoveredAlertPayload } from './alertBuilder';
@@ -27,6 +33,7 @@ export class RealtimeMonitorController {
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private localEnvTimer: NodeJS.Timeout | null = null;
+  private envWatcherAbort: AbortController | null = null;
   private clashDebounceTimer: NodeJS.Timeout | null = null;
   private netDebounceTimer: NodeJS.Timeout | null = null;
 
@@ -35,6 +42,7 @@ export class RealtimeMonitorController {
   private lastNetFingerprint = '';
   private lastAlertSignature: string | null = null;
   private lastGuardFailSignature: string | null = null;
+  private lastLocaleReadErrorLog: string | null = null;
 
   constructor(
     private readonly ctx: GuardRuntimeContext,
@@ -121,7 +129,132 @@ export class RealtimeMonitorController {
     this.claude.syncHeartbeatSchedule();
   }
 
+  public async pollWindowsLocaleOnce(options?: {
+    confirmDelayMs?: number;
+    readOptions?: WindowsLocaleReadOptions;
+  }): Promise<void> {
+    if (this.ctx.isStopped() || this.ctx.isSyncingLocale()) return;
+    const signal = options?.readOptions?.signal ?? this.envWatcherAbort?.signal;
+    const readOptions: WindowsLocaleReadOptions = {
+      ...options?.readOptions,
+      ...(signal ? { signal } : {}),
+    };
+    const confirmDelayMs = Math.max(0, options?.confirmDelayMs ?? 350);
+
+    const handleLocaleReadFailure = async (err: unknown): Promise<void> => {
+      if (
+        this.ctx.isStopped() ||
+        signal?.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      if (this.ctx.isSyncingLocale()) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      const currentLocale = this.ctx.getWinLocale();
+      const prevError = currentLocale.readError || null;
+      const nextLocale = createUnreadableWindowsLocaleState(detail, currentLocale);
+      this.ctx.setWinLocale(nextLocale);
+      if (this.lastLocaleReadErrorLog !== detail) {
+        this.lastLocaleReadErrorLog = detail;
+        this.ctx.logs.add('warn', `系统区域/时区读取异常（已保留当前会话待复核）：${detail}`);
+      }
+      if (this.claude.running) {
+        await this.claude.enforceRunningSafety('系统时区或区域读取异常');
+      }
+      if (prevError !== detail) {
+        this.ctx.emitState();
+      }
+    };
+
+    let firstRead: WindowsLocaleState;
+    try {
+      firstRead = await readWindowsLocaleState(readOptions);
+    } catch (err) {
+      await handleLocaleReadFailure(err);
+      return;
+    }
+
+    if (this.ctx.isStopped() || signal?.aborted || this.ctx.isSyncingLocale()) return;
+
+    const currentLocale = this.ctx.getWinLocale();
+    const sameLocale = (a: WindowsLocaleState, b: WindowsLocaleState) =>
+      a.timeZoneId.toLowerCase() === b.timeZoneId.toLowerCase() &&
+      a.regionCode.toUpperCase() === b.regionCode.toUpperCase();
+    const hasPriorValidLocale = Boolean(
+      currentLocale.timeZoneId &&
+        currentLocale.timeZoneId.trim() &&
+        isValidIsoCountryCode(currentLocale.regionCode)
+    );
+
+    let confirmedLocale = firstRead;
+    if (hasPriorValidLocale && !sameLocale(firstRead, currentLocale)) {
+      // 检测到时区或区域相对已知值发生变化时，短间隔复读确认，防止外部两步切换中间态或瞬时抖动误杀
+      for (let confirmRound = 0; confirmRound < 2; confirmRound++) {
+        if (confirmDelayMs > 0) {
+          try {
+            await sleep(confirmDelayMs, undefined, signal ? { signal } : undefined);
+          } catch {
+            return;
+          }
+        }
+        if (this.ctx.isStopped() || signal?.aborted || this.ctx.isSyncingLocale()) return;
+        let nextRead: WindowsLocaleState;
+        try {
+          nextRead = await readWindowsLocaleState(readOptions);
+        } catch (err) {
+          await handleLocaleReadFailure(err);
+          return;
+        }
+        if (this.ctx.isStopped() || signal?.aborted || this.ctx.isSyncingLocale()) return;
+        const prevCandidate = confirmedLocale;
+        confirmedLocale = nextRead;
+        if (sameLocale(confirmedLocale, currentLocale)) {
+          break;
+        }
+        if (sameLocale(confirmedLocale, prevCandidate)) {
+          break;
+        }
+      }
+    }
+
+    const latestCurrent = this.ctx.getWinLocale();
+    const latestWasUnreadable = !isWindowsLocaleReadable(latestCurrent);
+    const localeChanged = !sameLocale(confirmedLocale, latestCurrent);
+
+    this.lastLocaleReadErrorLog = null;
+    if (!localeChanged && !latestWasUnreadable) {
+      return;
+    }
+
+    this.ctx.setWinLocale(confirmedLocale);
+    if (localeChanged) {
+      this.ctx.logs.add(
+        'info',
+        `检测到系统区域/时区变更：${confirmedLocale.regionName} (${confirmedLocale.regionCode}) · ${confirmedLocale.timeZoneDisplayName}`
+      );
+    } else {
+      this.ctx.logs.add(
+        'info',
+        `系统区域/时区读取已恢复：${confirmedLocale.regionName} (${confirmedLocale.regionCode}) · ${confirmedLocale.timeZoneDisplayName}`
+      );
+    }
+    if (this.claude.running) {
+      await this.claude.enforceRunningSafety(
+        localeChanged ? '系统时区或区域变更' : '系统时区或区域读取恢复'
+      );
+    }
+    this.evaluateStatusOnly(
+      localeChanged ? '系统时区或区域变更' : '系统时区或区域读取恢复'
+    );
+  }
+
   public startLocalEnvironmentWatcher(): void {
+    if (this.envWatcherAbort && !this.envWatcherAbort.signal.aborted) {
+      this.envWatcherAbort.abort(Object.assign(new Error('重启环境监听'), { name: 'AbortError' }));
+    }
+    this.envWatcherAbort = new AbortController();
+
     const scheduleNext = (delayMs: number) => {
       if (this.ctx.isStopped()) return;
       if (this.localEnvTimer) {
@@ -149,22 +282,7 @@ export class RealtimeMonitorController {
 
         // 1. 每 ~7 秒同步一次外部手动修改的 Windows 时区与区域
         if (this.envTickCounter === 0 && !this.ctx.isSyncingLocale()) {
-          const latestLocale = await readWindowsLocaleState();
-          const currentLocale = this.ctx.getWinLocale();
-          const localeChanged =
-            latestLocale.timeZoneId !== currentLocale.timeZoneId ||
-            latestLocale.regionCode !== currentLocale.regionCode;
-          if (localeChanged) {
-            this.ctx.setWinLocale(latestLocale);
-            this.ctx.logs.add(
-              'info',
-              `检测到系统区域/时区变更：${latestLocale.regionName} (${latestLocale.regionCode}) · ${latestLocale.timeZoneDisplayName}`
-            );
-            if (this.claude.running) {
-              await this.claude.enforceRunningSafety('系统时区或区域变更');
-            }
-            this.evaluateStatusOnly('系统时区或区域变更');
-          }
+          await this.pollWindowsLocaleOnce();
         }
 
         // 2. 后台持续进程守护（通用受保护进程列表 + 实时监控默认地区校验）
@@ -382,6 +500,7 @@ export class RealtimeMonitorController {
   ): Promise<void> {
     const cfg = this.ctx.configStore.get();
     const winLocale = this.ctx.getWinLocale();
+    const winLocaleReadable = isWindowsLocaleReadable(winLocale);
     const previousStatus = this.status;
     let transition: 'disconnect' | 'mismatch' | 'locale-mismatch' | null = null;
     if (!cfg.monitorAlertEnabled) this.lastAlertSignature = null;
@@ -403,6 +522,7 @@ export class RealtimeMonitorController {
         transition = 'mismatch';
       } else if (
         enforceLocaleMatch &&
+        winLocaleReadable &&
         !isWindowsLocaleMatchingCountry(
           winLocale.timeZoneId,
           winLocale.regionCode,
@@ -429,13 +549,14 @@ export class RealtimeMonitorController {
         (this.lastProbe
           ? `${this.lastProbe.countryName} (${this.lastProbe.countryCode}) · IP: ${this.lastProbe.ip}`
           : '尚未获得出口信息');
-      const localeMatched = this.lastProbe
-        ? isWindowsLocaleMatchingCountry(
-            winLocale.timeZoneId,
-            winLocale.regionCode,
-            this.lastProbe.countryCode.toUpperCase()
-          )
-        : false;
+      const localeMatched =
+        winLocaleReadable && this.lastProbe
+          ? isWindowsLocaleMatchingCountry(
+              winLocale.timeZoneId,
+              winLocale.regionCode,
+              this.lastProbe.countryCode.toUpperCase()
+            )
+          : false;
       const label =
         transition === 'disconnect'
           ? '代理连接失败'
@@ -585,6 +706,7 @@ export class RealtimeMonitorController {
       unsafeReason = '实时监控代理连接异常断开期间禁止运行受保护进程';
     } else if (
       cfg.killOnLocaleMismatch &&
+      isWindowsLocaleReadable(winLocale) &&
       !isWindowsLocaleMatchingCountry(
         winLocale.timeZoneId,
         winLocale.regionCode,
@@ -757,6 +879,11 @@ export class RealtimeMonitorController {
       clearTimeout(this.localEnvTimer);
       this.localEnvTimer = null;
     }
+    if (this.envWatcherAbort && !this.envWatcherAbort.signal.aborted) {
+      this.envWatcherAbort.abort(Object.assign(new Error('停止环境监听'), { name: 'AbortError' }));
+    }
+    this.envWatcherAbort = null;
+    this.lastLocaleReadErrorLog = null;
     if (this.clashDebounceTimer) {
       clearTimeout(this.clashDebounceTimer);
       this.clashDebounceTimer = null;
