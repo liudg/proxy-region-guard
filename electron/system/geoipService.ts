@@ -44,7 +44,11 @@ export class GeoIpService {
       try {
         const stat = await fs.promises.stat(mmdbFile);
         if (stat.isFile() && stat.size > 1024) {
+          const buf = await fs.promises.readFile(mmdbFile);
+          const validatedReader = new Reader<AnyGeoRecord>(buf);
           this.mmdbFilePath = mmdbFile;
+          this.reader = validatedReader;
+          this.scheduleReaderRelease();
           this.dbSourceDescription = '内置离线库 (GeoLite2-Country.mmdb)';
           return;
         }
@@ -53,7 +57,7 @@ export class GeoIpService {
       }
     }
 
-    this.dbSourceDescription = '离线库未就绪 (仅使用边缘节点回退)';
+    throw new Error('离线 GeoIP 数据库 (geolite2-country.mmdb) 缺失或已损坏，已阻断启动');
   }
 
   public getSourceDescription(): string {

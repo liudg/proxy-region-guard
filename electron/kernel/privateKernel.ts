@@ -22,6 +22,7 @@ import {
   validateSavedChannel,
 } from './kernelConfigBuilder';
 import {
+  ensureNonClaudeKernelIsolationRules,
   findExistingKernelLease,
   inspectBridgeUpstreamTarget,
   inspectListeningPortConflict,
@@ -57,6 +58,8 @@ export class PrivateKernel extends EventEmitter {
   private listenerFaultRecoverable = false;
   private listenerOwnershipVerified = false;
   private verifyingForwarding = false;
+  private trafficQuarantinedReason: string | null = null;
+  private quarantinedMutedMixedPort = false;
   private ipv4Bridge: Ipv4ProxyBridge | null = null;
   private recoveryEpoch = 0;
   private forwardingStateSeq = 0;
@@ -111,6 +114,164 @@ export class PrivateKernel extends EventEmitter {
 
   public hasScheduledHealthTimer(): boolean {
     return this.timer !== null;
+  }
+
+  public isTrafficQuarantined(): boolean {
+    return this.trafficQuarantinedReason !== null;
+  }
+
+  /**
+   * 立即掐断该专属通道上的所有活跃代理连接（IPv4 本地桥接 Socket + 私有 Mihomo 内核连接池）
+   */
+  public disconnectActiveConnections(reason = '安全策略触发断流保护'): void {
+    this.ipv4Bridge?.disconnectAll(reason);
+    const lease = this.lease;
+    if (lease && isKernelPidAlive(lease.pid)) {
+      void mihomoRequest(lease.endpoint, '/connections', 'DELETE', undefined, undefined, 1200).catch(
+        () => undefined
+      );
+    }
+  }
+
+  /**
+   * 熔断级断流封锁门禁：
+   * 1. 同步封锁新连接接入并销毁全部在途桥接 Socket
+   * 2. 双栈直连模式下同步关闭 Mihomo mixed-port 监听，杜绝杀进程窗口期内客户端自动重连漏包
+   * 3. 清空 Mihomo 活跃连接池
+   */
+  public async quarantineConnections(reason = '安全策略触发断流封锁'): Promise<void> {
+    this.trafficQuarantinedReason = reason;
+    this.forwardingStateSeq++;
+    this.abortListenerRecovery(reason);
+    this.abortHealthCheck(reason);
+    this.ipv4Bridge?.disconnectAll(reason);
+    const lease = this.lease;
+    const saved = this.saved;
+    if (!lease || !isKernelPidAlive(lease.pid)) {
+      return;
+    }
+    if (saved && !saved.ipv4Only) {
+      this.quarantinedMutedMixedPort = true;
+      this.listenerOwnershipVerified = false;
+      let mutedConfirmed = false;
+      try {
+        // 严格串行：先关闭双栈监听入口，再清理存量活跃连接，最后回读确认 mixed-port 已置 0
+        await mihomoRequest(
+          lease.endpoint,
+          '/configs',
+          'PATCH',
+          { 'mixed-port': 0 },
+          undefined,
+          1000
+        );
+        await mihomoRequest(
+          lease.endpoint,
+          '/connections',
+          'DELETE',
+          undefined,
+          undefined,
+          800
+        ).catch(() => undefined);
+        const liveCfg = await mihomoRequest<Record<string, unknown>>(
+          lease.endpoint,
+          '/configs',
+          'GET',
+          undefined,
+          undefined,
+          800
+        );
+        mutedConfirmed = liveCfg?.['mixed-port'] === 0;
+      } catch {
+        mutedConfirmed = false;
+      }
+
+      if (!mutedConfirmed && isKernelPidAlive(lease.pid)) {
+        // Fail-Closed：双栈模式下若控制管道超时或拒绝关闭 mixed-port，立即核验并终止该私有内核进程以强制释放端口
+        if (this.child?.pid !== lease.pid) {
+          await verifyKernelProcessIdentity(this.directory, this.executable, lease);
+        }
+        if (isKernelPidAlive(lease.pid)) {
+          process.kill(lease.pid);
+        }
+        const killDeadline = Date.now() + 1500;
+        while (isKernelPidAlive(lease.pid) && Date.now() < killDeadline) {
+          await delay(40);
+        }
+        if (isKernelPidAlive(lease.pid)) {
+          throw new Error(
+            `无法关闭双栈私有内核监听端口且终止内核进程 (PID=${lease.pid}) 超时`
+          );
+        }
+      }
+      return;
+    }
+
+    await mihomoRequest(lease.endpoint, '/connections', 'DELETE', undefined, undefined, 800).catch(
+      () => undefined
+    );
+  }
+
+  /**
+   * 确认所有受管/未受管违规进程已彻底清空后，解除流量封锁门禁并恢复监听并重新校验端口归属
+   */
+  public async releaseQuarantine(): Promise<void> {
+    const neededUnmute = this.quarantinedMutedMixedPort;
+    this.trafficQuarantinedReason = null;
+    this.quarantinedMutedMixedPort = false;
+    this.forwardingStateSeq++;
+    if (!neededUnmute || this.stopped) return;
+    const lease = this.lease;
+    const saved = this.saved;
+    const mihomoPort = getEffectiveMihomoPort(saved);
+    if (lease && saved && mihomoPort && isKernelPidAlive(lease.pid)) {
+      this.listenerOwnershipVerified = false;
+      try {
+        await mihomoRequest(
+          lease.endpoint,
+          '/configs',
+          'PATCH',
+          { 'mixed-port': mihomoPort },
+          undefined,
+          2000
+        );
+        await this.verifyListener(true);
+      } catch (err) {
+        this.listenerOwnershipVerified = false;
+        this.fail(err);
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * 卫士主进程退出清场专用（仅用于 Claude 通道退出时同步切断本地转发端口；Antigravity 通道不调用以保留其私有内核）
+   */
+  public terminateOwnedKernelOnExitSync(): void {
+    this.trafficQuarantinedReason = '代理地区卫士已退出';
+    this.closeIpv4Bridge();
+    const lease = this.lease;
+    if (!lease || !isKernelPidAlive(lease.pid)) {
+      return;
+    }
+    const isVerifiedOwned =
+      this.child?.pid === lease.pid ||
+      path.basename(lease.executable || '').toLowerCase() === 'guard-mihomo.exe';
+    if (!isVerifiedOwned) {
+      return;
+    }
+    try {
+      process.kill(lease.pid);
+    } catch {
+      // already exited
+    }
+    this.child = null;
+    this.lease = null;
+    this.state.pid = null;
+    try {
+      fs.rmSync(path.join(this.directory, 'runtime.json'), { force: true });
+    } catch {
+      // ignore
+    }
   }
 
   private publish(): void {
@@ -171,6 +332,7 @@ export class PrivateKernel extends EventEmitter {
       lease,
       phase: this.state.phase,
       verifyingForwarding: this.verifyingForwarding,
+      quarantinedReason: this.trafficQuarantinedReason,
       stateError: this.state.error,
       verificationError: this.state.verificationError,
       listenerOwnershipVerified: this.listenerOwnershipVerified,
@@ -274,6 +436,8 @@ export class PrivateKernel extends EventEmitter {
 
   private setSelection(saved: SavedChannel | null): void {
     this.saved = saved;
+    this.trafficQuarantinedReason = null;
+    this.quarantinedMutedMixedPort = false;
     this.listenerFaultRecoverable = false;
     this.listenerOwnershipVerified = false;
     this.forwardingStateSeq++;
@@ -308,6 +472,32 @@ export class PrivateKernel extends EventEmitter {
       if (lease) {
         this.lease = lease;
         this.state.pid = lease.pid;
+        await ensureNonClaudeKernelIsolationRules(
+          this.channel,
+          this.directory,
+          saved,
+          lease
+        );
+        if (!saved.ipv4Only) {
+          const liveCfg = await mihomoRequest<Record<string, unknown>>(
+            lease.endpoint,
+            '/configs',
+            'GET',
+            undefined,
+            undefined,
+            2000
+          ).catch(() => null);
+          if (liveCfg && liveCfg['mixed-port'] === 0) {
+            await mihomoRequest(
+              lease.endpoint,
+              '/configs',
+              'PATCH',
+              { 'mixed-port': saved.port },
+              undefined,
+              2000
+            );
+          }
+        }
         await this.verifyListener(true);
         await this.ensureIpv4BridgeStarted(saved);
         await this.verifyForwarding();
@@ -380,10 +570,12 @@ export class PrivateKernel extends EventEmitter {
             } finally {
               fs.rmSync(pendingPath, { force: true });
             }
+            this.pruneObsoleteRevisions(next.revision);
           } else {
             fs.rmSync(pendingPath, { force: true });
             fs.rmSync(path.join(this.directory, 'current.json'), { force: true });
             this.setSelection(null);
+            this.pruneObsoleteRevisions(null);
             this.state.phase = 'idle';
             this.publish();
           }
@@ -432,6 +624,9 @@ export class PrivateKernel extends EventEmitter {
 
   public async checkReady(signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    if (this.trafficQuarantinedReason) {
+      throw new Error(this.trafficQuarantinedReason);
+    }
     if (this.state.phase !== 'ready') throw new Error(this.state.error || '私有内核尚未就绪');
     await this.verifyListener(!this.listenerOwnershipVerified, signal);
   }
@@ -450,6 +645,7 @@ export class PrivateKernel extends EventEmitter {
         this.stopped ||
         signal?.aborted ||
         !this.saved ||
+        this.trafficQuarantinedReason !== null ||
         (this.state.phase !== 'ready' && !canRecoverFromListenerFault)
       ) {
         return 'failed';
@@ -471,6 +667,7 @@ export class PrivateKernel extends EventEmitter {
       const isSuperseded = () =>
         this.stopped ||
         recoverySignal.aborted ||
+        this.trafficQuarantinedReason !== null ||
         this.saved !== savedAtStart ||
         this.state.generation !== generationAtStart;
 
@@ -597,7 +794,8 @@ export class PrivateKernel extends EventEmitter {
           const conflictCheck = await inspectListeningPortConflict(
             mihomoPortAtFault,
             leaseAtFault.pid,
-            recoverySignal
+            recoverySignal,
+            Boolean(savedAtStart.ipv4Only)
           );
           if (isSuperseded()) return 'failed';
           if (!this.lease || this.lease !== leaseAtFault || !isKernelPidAlive(leaseAtFault.pid)) {
@@ -734,6 +932,8 @@ export class PrivateKernel extends EventEmitter {
       (await prepareKernelRevision(this.channel, this.directory, this.executable, saved));
     const revisionDirectory = path.join(this.directory, saved.revision);
     this.forwardingStateSeq++;
+    // 注意：此处严禁清除 this.trafficQuarantinedReason，确保内核崩溃自动重启期间若旧 Claude 会话尚未彻底退出，新内核继续维持封锁门禁直至显式 releaseQuarantine
+    this.quarantinedMutedMixedPort = false;
     this.listenerFaultRecoverable = false;
     this.listenerOwnershipVerified = false;
     this.state.phase = this.retries.length ? 'recovering' : 'starting';
@@ -787,7 +987,9 @@ export class PrivateKernel extends EventEmitter {
         this.unexpectedExit(`私有内核退出：${signal || code}`);
       });
       let lastError: unknown;
-      const deadline = Date.now() + 10000;
+      const startedAt = Date.now();
+      let lastRebindAttemptAt = startedAt;
+      const deadline = startedAt + 15000;
       while (Date.now() < deadline) {
         if (this.stopped || startupSignal.aborted) {
           throw Object.assign(new Error('私有内核启动已取消'), { name: 'AbortError' });
@@ -804,6 +1006,38 @@ export class PrivateKernel extends EventEmitter {
             throw Object.assign(new Error('私有内核启动已取消'), { name: 'AbortError' });
           }
           lastError = error;
+          // Windows 上刚终止旧内核或短生命周期出站连接释放同端口句柄期间，新 Mihomo 首轮启动 bind() 可能瞬时失败且进程不会自行重试绑定；
+          // 当控制命名管道已就绪且目标端口无外部监听者时，通过 PUT /configs?force=true 触发内核重新绑定监听。
+          if (
+            Date.now() - lastRebindAttemptAt >= 1200 &&
+            this.lease &&
+            !(error instanceof PortOwnershipError) &&
+            !(await isLocalPortListening(mihomoPort, 300, startupSignal))
+          ) {
+            const pipeReady = await mihomoRequest<Record<string, unknown>>(
+              this.lease.endpoint,
+              '/configs',
+              'GET',
+              undefined,
+              startupSignal,
+              1000
+            )
+              .then(() => true)
+              .catch(() => false);
+            if (pipeReady && this.lease && !this.stopped && !startupSignal.aborted) {
+              lastRebindAttemptAt = Date.now();
+              const configPath = path.join(revisionDirectory, 'config.yaml');
+              const payload = fs.readFileSync(configPath, 'utf8');
+              await mihomoRequest(
+                this.lease.endpoint,
+                '/configs?force=true',
+                'PUT',
+                { payload },
+                startupSignal,
+                5000
+              ).catch(() => undefined);
+            }
+          }
           await delay(150, undefined, { signal: startupSignal }).catch(() => undefined);
         }
       }
@@ -811,6 +1045,29 @@ export class PrivateKernel extends EventEmitter {
       await this.ensureIpv4BridgeStarted(saved);
       listenerVerified = true;
       await this.verifyForwarding(startupSignal);
+      if (this.trafficQuarantinedReason !== null && this.lease) {
+        this.ipv4Bridge?.disconnectAll(this.trafficQuarantinedReason);
+        if (!saved.ipv4Only) {
+          this.quarantinedMutedMixedPort = true;
+          this.listenerOwnershipVerified = false;
+          await mihomoRequest(
+            this.lease.endpoint,
+            '/configs',
+            'PATCH',
+            { 'mixed-port': 0 },
+            startupSignal,
+            1500
+          );
+          await mihomoRequest(
+            this.lease.endpoint,
+            '/connections',
+            'DELETE',
+            undefined,
+            startupSignal,
+            800
+          ).catch(() => undefined);
+        }
+      }
       if (
         this.stopped &&
         !this.shuttingDown &&
@@ -872,12 +1129,17 @@ export class PrivateKernel extends EventEmitter {
           const savedAtStart = this.saved;
           const generationAtStart = this.state.generation;
           if (!leaseAtStart || !savedAtStart || this.state.phase !== 'ready') return;
+          if (this.trafficQuarantinedReason !== null) {
+            this.scheduleHealth();
+            return;
+          }
           const healthCtrl = new AbortController();
           this.healthAbort = healthCtrl;
           const healthSignal = healthCtrl.signal;
           const isHealthCheckCurrent = (): boolean =>
             !this.stopped &&
             !healthSignal.aborted &&
+            this.trafficQuarantinedReason === null &&
             this.lease === leaseAtStart &&
             this.saved === savedAtStart &&
             this.state.phase === 'ready' &&
@@ -927,7 +1189,8 @@ export class PrivateKernel extends EventEmitter {
               const conflictCheck = await inspectListeningPortConflict(
                 mihomoPortAtStart,
                 leaseAtStart.pid,
-                healthSignal
+                healthSignal,
+                Boolean(savedAtStart.ipv4Only)
               );
               if (abortIfSupersededOrDead()) return;
               if (conflictCheck.lookupError !== null) {
@@ -1118,6 +1381,23 @@ export class PrivateKernel extends EventEmitter {
     this.abortListenerRecovery('停止私有内核后台巡检');
     this.abortForwardingProbe('停止私有内核后台巡检');
     this.closeIpv4Bridge();
+  }
+
+  private pruneObsoleteRevisions(keepRevision: string | null): void {
+    try {
+      for (const entry of fs.readdirSync(this.directory, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (!/^[0-9a-f-]{36}$/i.test(entry.name)) continue;
+        if (keepRevision && entry.name.toLowerCase() === keepRevision.toLowerCase()) continue;
+        try {
+          fs.rmSync(path.join(this.directory, entry.name), { recursive: true, force: true });
+        } catch {
+          // ignore locked directory
+        }
+      }
+    } catch {
+      // ignore cleanup failure
+    }
   }
 
   public async shutdown(): Promise<void> {

@@ -89,8 +89,12 @@ export class PrivateChannelCoordinator {
   }
 
   public async ensurePrivateChannelReadyForLaunch(
-    channel: PrivateChannelId
+    channel: PrivateChannelId,
+    signal?: AbortSignal
   ): Promise<{ ok: boolean; error?: string }> {
+    if (signal?.aborted) {
+      return { ok: false, error: '请求已取消' };
+    }
     if (channel === 'claude') {
       const cfg = this.ctx.configStore.get();
       const kernel = this.ctx.privateProxies.channels.claude;
@@ -109,14 +113,23 @@ export class PrivateChannelCoordinator {
         if (!migrated.ok) {
           return migrated;
         }
+        if (signal?.aborted) {
+          return { ok: false, error: '请求已取消' };
+        }
       }
     }
-    let bindRes = await this.checkPrivateReady(channel);
+    let bindRes = await this.checkPrivateReady(channel, signal);
+    if (signal?.aborted) {
+      return { ok: false, error: '请求已取消' };
+    }
     if (!bindRes.ok || this.ctx.privateProxies.channels[channel].getState().verificationError) {
       const recovered =
-        await this.ctx.privateProxies.channels[channel].recoverListenerIfNeeded();
+        await this.ctx.privateProxies.channels[channel].recoverListenerIfNeeded(signal);
+      if (signal?.aborted) {
+        return { ok: false, error: '请求已取消' };
+      }
       if (recovered !== 'failed') {
-        bindRes = await this.checkPrivateReady(channel);
+        bindRes = await this.checkPrivateReady(channel, signal);
       }
     }
     return bindRes;

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import electron from 'electron';
+import { compileGuardCliShim } from './compile-cli-shim.mjs';
 
 function generateSelfSignedTestCert(dnsNames, ipv4List) {
   const derLen = (n) => {
@@ -99,15 +100,33 @@ function generateSelfSignedTestCert(dnsNames, ipv4List) {
 
 const directory = await mkdtemp(path.join(tmpdir(), 'guard-regression-'));
 try {
-  const entries = process.argv[2] ? [process.argv[2]] : ['tests/regression.ts', 'tests/proxyConsensus.ts', 'tests/appIdentity.ts', 'tests/claudeVerificationRecovery.ts', 'tests/updaterIntegration.ts'];
+  compileGuardCliShim(path.resolve('dist-electron'));
+  const entries = process.argv[2]
+    ? [process.argv[2]]
+    : [
+        'tests/regression.ts',
+        'tests/proxyConsensus.ts',
+        'tests/appIdentity.ts',
+        'tests/claudeVerificationRecovery.ts',
+        'tests/cliProtectionIntegration.ts',
+        'tests/updaterIntegration.ts',
+      ];
   const updaterApp = path.join(directory, 'updater-app.cjs');
   await build({ entryPoints: ['tests/updaterApp.ts'], outfile: updaterApp, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
   const testTlsCertPath = path.join(directory, 'test-tls-ca.pem');
   const testTlsKeyPath = path.join(directory, 'test-tls-key.pem');
-  if (entries.some((entry) => path.basename(entry) === 'proxyConsensus.ts')) {
+  if (
+    entries.some((entry) => {
+      const base = path.basename(entry);
+      return base === 'proxyConsensus.ts' || base === 'cliProtectionIntegration.ts';
+    })
+  ) {
     const { certPem, keyPem } = generateSelfSignedTestCert(
       [
         'claude.ai',
+        'api.anthropic.com',
+        'bridge.claudeusercontent.com',
+        'claude-proxy-verify.invalid',
         'ipv4.icanhazip.com',
         'checkip.amazonaws.com',
         'api.ipify.org',
@@ -140,13 +159,15 @@ try {
         js: `(() => { let fatal = false; const exitFail = () => { try { require('electron').app.exit(1); } catch { process.exit(1); } }; const fail = (type, tag, err) => { process.exitCode = 1; if (fatal) return; fatal = true; console.error(tag, err); if (process.listenerCount(type) > 1) { setTimeout(exitFail, 8000).unref(); return; } setImmediate(exitFail); }; process.on('uncaughtException', (err) => fail('uncaughtException', '[uncaughtException]', err)); process.on('unhandledRejection', (err) => fail('unhandledRejection', '[unhandledRejection]', err)); })();`,
       },
     });
-    const isProxyConsensus = path.basename(entry) === 'proxyConsensus.ts';
+    const needsTlsCerts =
+      path.basename(entry) === 'proxyConsensus.ts' ||
+      path.basename(entry) === 'cliProtectionIntegration.ts';
     const env = {
       ...process.env,
       GUARD_TEST_NODE: process.execPath,
       GUARD_TEST_DATA: path.join(directory, `user-data-${index}`),
       GUARD_UPDATER_TEST_APP: updaterApp,
-      ...(isProxyConsensus
+      ...(needsTlsCerts
         ? {
             NODE_EXTRA_CA_CERTS: testTlsCertPath,
             GUARD_TEST_TLS_CERT: testTlsCertPath,

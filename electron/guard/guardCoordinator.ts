@@ -1,17 +1,28 @@
 import { EventEmitter } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   AlertPayload,
   AntigravityLaunchResult,
   AppConfig,
   AppStateSnapshot,
   ClaudeLaunchResult,
+  CliProtectionState,
   GuardEventLog,
+  GuardStatus,
   LocaleSyncResult,
   PrivateChannelId,
   UpdateStateSnapshot,
   WindowsLocaleState,
 } from '../../src/shared/types';
+import { isValidIsoCountryCode } from '../../src/shared/countries';
+import { isWindowsLocaleReadable } from '../../src/shared/timezones';
 import { ClashMonitor } from '../clash';
+import {
+  CliLeaseAcquireDecision,
+  CliLeaseAcquireInput,
+  CliSessionServer,
+  CliShimManager,
+} from '../cli';
 import { PrivateProxyService } from '../kernel';
 import {
   ConfigStore,
@@ -20,11 +31,11 @@ import {
   detectAntigravityInstallation,
   detectClaudeInstallation,
   GeoIpService,
-  getNetworkInterfaceFingerprint,
   inspectRunningAntigravityProcesses,
   readWindowsLocaleState,
   readWindowsSystemProxy,
   SystemProxyState,
+  WindowsLocaleReadOptions,
 } from '../system';
 import { UpdaterHostAdapter } from '../updater';
 import {
@@ -41,15 +52,15 @@ import { GuardRuntimeContext } from './guardTypes';
 import { LocaleSyncController } from './localeSyncController';
 import { PrivateChannelCoordinator } from './privateChannelCoordinator';
 import { ProcessKillQueue } from './processKillQueue';
-import { RealtimeMonitorController } from './realtimeMonitorController';
 
 export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter {
   public readonly logs = new EventLogStore();
   public readonly killQueue = new ProcessKillQueue();
+  public readonly cliShims = new CliShimManager();
+  public readonly cliSessions: CliSessionServer;
   public readonly channels: PrivateChannelCoordinator;
   public readonly claude: ClaudeGuardController;
   public readonly antigravity: AntigravityGuardController;
-  public readonly monitor: RealtimeMonitorController;
   public readonly localeSync: LocaleSyncController;
 
   public winLocale: WindowsLocaleState = {
@@ -62,18 +73,39 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
 
   private started = false;
   private stopped = false;
+  private preparingForUpdate = false;
   private syncingLocale = false;
   private applicationChanges = new Set<PrivateChannelId | 'global'>();
   private cachedSysProxy: { state: SystemProxyState; readAt: number } | null = null;
   private updateStateProvider: (() => UpdateStateSnapshot) | null = null;
 
+  private localEnvTimer: NodeJS.Timeout | null = null;
+  private envWatcherAbort: AbortController | null = null;
+  private envTickCounter = 0;
+  private winLocaleWriteEpoch = 0;
+  private lastLocaleReadErrorLog: string | null = null;
+
   constructor(
     private readonly configStore: ConfigStore,
     private readonly geoIp: GeoIpService,
     private readonly clashMonitor: ClashMonitor,
-    private readonly privateProxies: PrivateProxyService
+    private readonly privateProxies: PrivateProxyService,
+    private readonly localeReadOptions?: WindowsLocaleReadOptions
   ) {
     super();
+
+    this.cliSessions = new CliSessionServer(
+      {
+        onAcquireLease: (input) => this.handleAcquireCliLease(input),
+        onSessionsChanged: () => {
+          if (this.stopped) return;
+          this.claude.handleCliSessionsChanged();
+          this.emitState();
+        },
+      },
+      undefined,
+      () => this.cliShims.getShimsDir()
+    );
 
     const ctx: GuardRuntimeContext = {
       configStore: this.configStore,
@@ -82,12 +114,17 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
       privateProxies: this.privateProxies,
       logs: this.logs,
       killQueue: this.killQueue,
+      cliSessions: this.cliSessions,
+      cliShims: this.cliShims,
       isStarted: () => this.started,
       isStopped: () => this.stopped,
+      isPreparingForUpdate: () => this.preparingForUpdate,
       getWinLocale: () => this.winLocale,
       setWinLocale: (locale) => {
+        this.winLocaleWriteEpoch++;
         this.winLocale = locale;
       },
+      getLocaleReadOptions: () => this.localeReadOptions,
       isSyncingLocale: () => this.syncingLocale,
       setSyncingLocale: (syncing) => {
         this.syncingLocale = syncing;
@@ -98,24 +135,25 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
       emitState: () => this.emitState(),
       emitGuardAlert: (input) => this.emitGuardAlert(input),
       emitSystemAlert: (alertType, message) => this.emitSystemAlert(alertType, message),
-      emitRecoveredAlert: (payload) => this.emit('alert-recovered', payload),
       getSnapshot: () => this.getSnapshot(),
     };
 
     this.channels = new PrivateChannelCoordinator(ctx);
     this.claude = new ClaudeGuardController(ctx, this.channels);
     this.antigravity = new AntigravityGuardController(ctx, this.channels);
-    this.monitor = new RealtimeMonitorController(ctx, this.claude, this.antigravity);
-    this.localeSync = new LocaleSyncController(ctx, this.claude, this.monitor);
+    this.localeSync = new LocaleSyncController(ctx, this.claude);
 
     this.bindSubsystemEvents();
   }
 
-  private bindSubsystemEvents(): void {
-    this.clashMonitor.on('clash-change', (reason: string) => {
-      this.monitor.handleClashChangeDebounced(reason);
-    });
+  private handleAcquireCliLease(input: CliLeaseAcquireInput): Promise<CliLeaseAcquireDecision> {
+    if (input.channel === 'claude' || input.command === 'claude' || input.command.startsWith('claude-')) {
+      return this.claude.acquireCliLease(input);
+    }
+    return this.antigravity.acquireDedicatedCliLease(input);
+  }
 
+  private bindSubsystemEvents(): void {
     this.privateProxies.on('state', () => {
       if (!this.stopped) this.emitState();
     });
@@ -157,11 +195,11 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     this.clashMonitor.on('tun-enabled', () => {
       this.emitSystemAlert(
         'tun-enabled',
-        '检测到 Clash Verge 已开启 TUN。当前专属代理尚未兼容 TUN 模式，Clash Verge 切换订阅、重启或退出可能影响 Claude 和 Antigravity 的连接。请关闭 TUN。'
+        '检测到 Clash Verge 已开启 TUN。当前专属代理尚未兼容 TUN 模式，Clash Verge 切换订阅、重启或退出可能影响 Claude 和专属代理连接。请关闭 TUN。'
       );
     });
     this.clashMonitor.on('clash-status-updated', () => {
-      this.monitor.handleClashStatusUpdated();
+      if (!this.stopped) this.emitState();
     });
   }
 
@@ -177,18 +215,14 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   }
 
   private emitGuardAlert(input: GuardAlertInput): void {
-    const payload: AlertPayload | null = buildGuardAlertPayload({
+    const payload: AlertPayload = buildGuardAlertPayload({
       input,
       cfg: this.configStore.get(),
-      clash: this.clashMonitor.getRuntimeInfo(),
       claudeNodeProbe: this.claude.getNodeProbe(),
-      monitorLastProbe: this.monitor.getLastProbe(),
       geoIp: this.geoIp,
       winLocale: this.winLocale,
     });
-    if (payload) {
-      this.emit('trigger-alert', payload);
-    }
+    this.emit('trigger-alert', payload);
   }
 
   private emitState(): void {
@@ -224,6 +258,232 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     }
   }
 
+  public async syncCliShimsFromConfig(cfg: AppConfig = this.configStore.get()): Promise<void> {
+    const res = await this.cliShims.sync({
+      claudeCliEnabled: cfg.claudeCliEnabled,
+      claudeDedicatedPort: cfg.dedicatedProxyPort,
+      customClaudeDesktopExePath: cfg.claudeExePath,
+      dedicatedCliCommands: cfg.dedicatedCliCommands,
+      antigravityDedicatedPort: cfg.antigravityDedicatedPort,
+    });
+    if (res.pathSyncError) {
+      this.logs.add('warn', res.pathSyncError);
+    }
+  }
+
+  public async refreshCliState(): Promise<AppStateSnapshot> {
+    await this.syncCliShimsFromConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async pollWindowsLocaleOnce(options?: {
+    confirmDelayMs?: number;
+    readOptions?: WindowsLocaleReadOptions;
+  }): Promise<void> {
+    if (this.stopped || this.syncingLocale) return;
+    const signal = options?.readOptions?.signal ?? this.envWatcherAbort?.signal;
+    const readOptions: WindowsLocaleReadOptions = {
+      ...this.localeReadOptions,
+      ...options?.readOptions,
+      ...(signal ? { signal } : {}),
+    };
+    const confirmDelayMs = Math.max(0, options?.confirmDelayMs ?? 350);
+    const epochAtPollStart = this.winLocaleWriteEpoch;
+
+    const handleLocaleReadFailure = async (err: unknown): Promise<void> => {
+      if (
+        this.stopped ||
+        signal?.aborted ||
+        this.winLocaleWriteEpoch !== epochAtPollStart ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      if (this.syncingLocale) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      const currentLocale = this.winLocale;
+      const prevError = currentLocale.readError || null;
+      const nextLocale = createUnreadableWindowsLocaleState(detail, currentLocale);
+      this.winLocaleWriteEpoch++;
+      this.winLocale = nextLocale;
+      if (this.lastLocaleReadErrorLog !== detail) {
+        this.lastLocaleReadErrorLog = detail;
+        this.logs.add('warn', `系统区域/时区读取异常（已保留当前会话待复核）：${detail}`);
+      }
+      if (this.claude.running) {
+        await this.claude.enforceRunningSafety('系统时区或区域读取异常');
+      }
+      if (prevError !== detail) {
+        this.emitState();
+      }
+    };
+
+    let firstRead: WindowsLocaleState;
+    try {
+      firstRead = await readWindowsLocaleState(readOptions);
+    } catch (err) {
+      await handleLocaleReadFailure(err);
+      return;
+    }
+
+    if (
+      this.stopped ||
+      signal?.aborted ||
+      this.syncingLocale ||
+      this.winLocaleWriteEpoch !== epochAtPollStart
+    ) {
+      return;
+    }
+
+    const currentLocale = this.winLocale;
+    const sameLocale = (a: WindowsLocaleState, b: WindowsLocaleState) =>
+      a.timeZoneId.toLowerCase() === b.timeZoneId.toLowerCase() &&
+      a.regionCode.toUpperCase() === b.regionCode.toUpperCase();
+    const hasPriorValidLocale = Boolean(
+      currentLocale.timeZoneId &&
+        currentLocale.timeZoneId.trim() &&
+        isValidIsoCountryCode(currentLocale.regionCode)
+    );
+
+    let confirmedLocale = firstRead;
+    if (hasPriorValidLocale && !sameLocale(firstRead, currentLocale)) {
+      for (let confirmRound = 0; confirmRound < 2; confirmRound++) {
+        if (confirmDelayMs > 0) {
+          try {
+            await sleep(confirmDelayMs, undefined, signal ? { signal } : undefined);
+          } catch {
+            return;
+          }
+        }
+        if (
+          this.stopped ||
+          signal?.aborted ||
+          this.syncingLocale ||
+          this.winLocaleWriteEpoch !== epochAtPollStart
+        ) {
+          return;
+        }
+        let nextRead: WindowsLocaleState;
+        try {
+          nextRead = await readWindowsLocaleState(readOptions);
+        } catch (err) {
+          await handleLocaleReadFailure(err);
+          return;
+        }
+        if (
+          this.stopped ||
+          signal?.aborted ||
+          this.syncingLocale ||
+          this.winLocaleWriteEpoch !== epochAtPollStart
+        ) {
+          return;
+        }
+        const prevCandidate = confirmedLocale;
+        confirmedLocale = nextRead;
+        if (sameLocale(confirmedLocale, currentLocale)) {
+          break;
+        }
+        if (sameLocale(confirmedLocale, prevCandidate)) {
+          break;
+        }
+      }
+    }
+
+    if (this.winLocaleWriteEpoch !== epochAtPollStart) {
+      return;
+    }
+
+    const latestCurrent = this.winLocale;
+    const latestWasUnreadable = !isWindowsLocaleReadable(latestCurrent);
+    const localeChanged = !sameLocale(confirmedLocale, latestCurrent);
+
+    this.lastLocaleReadErrorLog = null;
+    if (!localeChanged && !latestWasUnreadable) {
+      return;
+    }
+
+    this.winLocaleWriteEpoch++;
+    this.winLocale = confirmedLocale;
+    if (localeChanged) {
+      this.logs.add(
+        'info',
+        `检测到系统区域/时区变更：${confirmedLocale.regionName} (${confirmedLocale.regionCode}) · ${confirmedLocale.timeZoneDisplayName}`
+      );
+    } else {
+      this.logs.add(
+        'info',
+        `系统区域/时区读取已恢复：${confirmedLocale.regionName} (${confirmedLocale.regionCode}) · ${confirmedLocale.timeZoneDisplayName}`
+      );
+    }
+    if (this.claude.running) {
+      await this.claude.enforceRunningSafety(
+        localeChanged ? '系统时区或区域变更' : '系统时区或区域读取恢复'
+      );
+    }
+    this.emitState();
+  }
+
+  private startLocalEnvironmentWatcher(): void {
+    if (this.envWatcherAbort && !this.envWatcherAbort.signal.aborted) {
+      this.envWatcherAbort.abort(Object.assign(new Error('重启环境监听'), { name: 'AbortError' }));
+    }
+    this.envWatcherAbort = new AbortController();
+
+    const scheduleNext = (delayMs: number) => {
+      if (this.stopped) return;
+      if (this.localEnvTimer) {
+        clearTimeout(this.localEnvTimer);
+      }
+      this.localEnvTimer = setTimeout(() => {
+        this.localEnvTimer = null;
+        void runEnvTick();
+      }, delayMs);
+    };
+
+    const runEnvTick = async () => {
+      if (this.stopped) return;
+      this.envTickCounter = (this.envTickCounter + 1) % 2;
+      const cfg = this.configStore.get();
+
+      try {
+        const agChanged = await this.antigravity.pollRunningProcesses(
+          cfg.antigravityDedicatedPort
+        );
+        if (agChanged) {
+          this.emitState();
+        }
+      } catch {
+        // Antigravity 状态展示轮询异常不阻塞下方系统时区安全检查
+      }
+
+      if (this.envTickCounter === 0 && !this.syncingLocale) {
+        try {
+          await this.pollWindowsLocaleOnce();
+        } catch (localePollErr) {
+          const detail =
+            localePollErr instanceof Error ? localePollErr.message : String(localePollErr);
+          this.logs.add('warn', `系统时区/区域巡检异常：${detail}`);
+        }
+      }
+
+      scheduleNext(3500);
+    };
+
+    scheduleNext(3500);
+  }
+
+  private stopLocalEnvironmentWatcher(): void {
+    if (this.localEnvTimer) {
+      clearTimeout(this.localEnvTimer);
+      this.localEnvTimer = null;
+    }
+    if (this.envWatcherAbort && !this.envWatcherAbort.signal.aborted) {
+      this.envWatcherAbort.abort(Object.assign(new Error('停止环境监听'), { name: 'AbortError' }));
+    }
+    this.envWatcherAbort = null;
+  }
+
   public async restorePrivateSelections(): Promise<void> {
     await this.privateProxies.restore();
     for (const channel of ['claude', 'antigravity'] as const) {
@@ -238,7 +498,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
           if (this.claude.running) {
             this.logs.add(
               'warn',
-              '检测到已有运行中的 Claude 会话，已暂留现有私有内核出站模式以避免中断外部会话；待 Claude 退出或下次从专栏启动前将自动应用「强制通道仅走 IPv4 出站」设置'
+              '检测到已有运行中的 Claude 会话，已暂留现有私有内核出站模式以避免中断外部会话；待 Claude 退出或下次启动前将自动应用「强制通道仅走 IPv4 出站」设置'
             );
           } else {
             this.claude.abortActiveProbe('升级 Claude 私有内核 IPv4 模式');
@@ -327,11 +587,12 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
 
   public async start(): Promise<void> {
     this.stopped = false;
+    this.preparingForUpdate = false;
     this.started = true;
     let cfg = this.configStore.get();
     const readInitialLocaleSafe = async (): Promise<WindowsLocaleState> => {
       try {
-        return await readWindowsLocaleState();
+        return await readWindowsLocaleState(this.localeReadOptions);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         this.logs.add('warn', `启动初期读取系统时区/区域失败，将自动后台重试：${detail}`);
@@ -339,12 +600,12 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
       }
     };
 
-    const [sys, initialLocale, claudeInstall, claudeProc, agInstall, agProc] =
+    const [, initialLocale, claudeInstall, claudeProc, agInstall, agProc] =
       await Promise.all([
         this.getSystemProxyFresh(true),
         readInitialLocaleSafe(),
         detectClaudeInstallation(cfg.claudeExePath),
-        countRunningClaudeProcesses(),
+        countRunningClaudeProcesses(false, cfg.claudeExePath),
         detectAntigravityInstallation(cfg.antigravityExePath),
         inspectRunningAntigravityProcesses(cfg.antigravityDedicatedPort),
       ]);
@@ -352,20 +613,32 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     this.winLocale = initialLocale;
     this.claude.applyDetectedState(claudeInstall, claudeProc);
     this.antigravity.applyDetectedState(agInstall, agProc);
-    this.monitor.applyInitialNetworkSnapshots(sys, getNetworkInterfaceFingerprint());
 
     this.clashMonitor.start();
     await this.restorePrivateSelections();
+    await this.cliSessions.start();
     cfg = this.configStore.get();
-    this.monitor.startLocalEnvironmentWatcher();
+    try {
+      await this.syncCliShimsFromConfig(cfg);
+    } catch (shimErr) {
+      const detail = shimErr instanceof Error ? shimErr.message : String(shimErr);
+      const errMsg = `同步终端 CLI 命令垫片失败：${detail}`;
+      this.cliShims.recordSyncFailure(errMsg);
+      this.logs.add('danger', errMsg);
+    }
+
+    this.startLocalEnvironmentWatcher();
     this.claude.startExclusiveWatcher();
-    this.monitor.restartHeartbeatTimer();
+    this.claude.syncHeartbeatSchedule();
 
     if (cfg.selectedClashNode) {
       this.claude.beginStartupExternalBaselineIfNeeded(cfg);
       void this.claude.probeNodeNow('应用启动检测 Claude 专属节点');
     }
-    await this.monitor.checkNow('应用启动首次检测');
+    if (cfg.antigravityClashNode) {
+      void this.antigravity.probeNodeNow();
+    }
+    this.emitState();
   }
 
   public stop(): void {
@@ -373,24 +646,36 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     const wasStarted = this.started;
     this.stopped = true;
     this.started = false;
+    this.preparingForUpdate = false;
 
+    this.stopLocalEnvironmentWatcher();
+    this.claude.prepareExitDisconnectSync(wasStarted);
+    this.cliSessions.stop(wasStarted);
     this.claude.stop(wasStarted);
     this.antigravity.stop();
     this.clashMonitor.stop();
-    this.monitor.stop();
+  }
+
+  public setPreparingForUpdate(preparing: boolean): void {
+    this.preparingForUpdate = preparing;
+    if (preparing) {
+      this.claude.bumpRoutingEpoch('正在准备应用软件更新');
+    }
   }
 
   public async prepareForUpdate(): Promise<void> {
+    this.setPreparingForUpdate(true);
     this.stop();
     await this.privateProxies.shutdown();
   }
 
   public async resumeAfterUpdateFailure(): Promise<void> {
+    this.preparingForUpdate = false;
     await this.start();
   }
 
   public restartHeartbeatTimer(): void {
-    this.monitor.restartHeartbeatTimer();
+    this.claude.syncHeartbeatSchedule();
   }
 
   public async updateConfig(
@@ -415,6 +700,13 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
         previous.antigravityClashProfileUid !== requested.antigravityClashProfileUid ||
         previous.antigravityDedicatedPort !== requested.antigravityDedicatedPort;
 
+      const cliShimInputsChanged =
+        previous.claudeCliEnabled !== requested.claudeCliEnabled ||
+        previous.claudeExePath !== requested.claudeExePath ||
+        previous.dedicatedProxyPort !== requested.dedicatedProxyPort ||
+        previous.antigravityDedicatedPort !== requested.antigravityDedicatedPort ||
+        previous.dedicatedCliCommands.join(',') !== requested.dedicatedCliCommands.join(',');
+
       if (needsClaudeChannelRebuild) {
         if (claudeIpv4Changed && !claudeNodeOrPortChanged && !options?.confirmTerminateClaude) {
           if (this.started) {
@@ -429,6 +721,24 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
           this.claude.resetVerificationStateWithoutKilling('调整 Claude 专属代理配置');
         } else {
           await this.claude.stopBeforeRoutingChange();
+        }
+      } else if (previous.claudeCliEnabled && !requested.claudeCliEnabled) {
+        // 关闭终端 claude CLI 守护时，先阻塞新租约并同步安全关闭所有运行中的受管 claude CLI 会话（未杀净必须显式报错阻断）
+        this.claude.bumpRoutingEpoch('已关闭终端 claude 命令守护');
+        const cliStop = await this.cliSessions.terminateChannelSessions(
+          'claude',
+          '已关闭终端 claude 命令守护'
+        );
+        if (cliStop.killedCount > 0) {
+          this.logs.add('info', `关闭 CLI 守护，已结束活跃会话：${cliStop.killedSummary.join(', ')}`);
+        }
+        if (cliStop.failedPids.length > 0) {
+          const failMsg =
+            cliStop.errorDetail ||
+            `部分运行中的终端 claude 会话未能终止 (PID=${cliStop.failedPids.join(',')})，已取消关闭守护`;
+          this.logs.add('danger', failMsg);
+          this.emitState();
+          throw new Error(failMsg);
         }
       }
 
@@ -500,8 +810,33 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
         throw saveError;
       }
 
+      if (cliShimInputsChanged && this.started) {
+        await this.syncCliShimsFromConfig(next);
+        if (previous.claudeCliEnabled !== next.claudeCliEnabled) {
+          this.logs.add(
+            'info',
+            next.claudeCliEnabled
+              ? '已开启终端 claude 命令守护（启动前自动执行三重校验，违规或退出即熔断）'
+              : '已关闭终端 claude 命令守护并移除命令垫片'
+          );
+        } else if (
+          previous.dedicatedCliCommands.join(',') !== next.dedicatedCliCommands.join(',')
+        ) {
+          this.logs.add(
+            'info',
+            next.dedicatedCliCommands.length > 0
+              ? `已更新专属代理 CLI 接管列表：${next.dedicatedCliCommands.join(', ')}`
+              : '已清空专属代理 CLI 接管列表'
+          );
+        }
+      }
+
       if (previous.heartbeatIntervalSec !== next.heartbeatIntervalSec && this.started) {
-        this.monitor.restartHeartbeatTimer();
+        this.claude.syncHeartbeatSchedule();
+      }
+
+      if (!previous.claudeExclusiveGuard && next.claudeExclusiveGuard && this.started) {
+        this.claude.startExclusiveWatcher();
       }
 
       if (claudeChanged) {
@@ -537,7 +872,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
         this.logs.add(
           'info',
           next.claudeLockExitIp
-            ? '已开启 Claude 会话出口 IP 锁定（运行期出口 IP 变更将立即强杀保护）'
+            ? '已开启 Claude 会话出口 IP 锁定（运行期出口 IP 变更将立即熔断保护）'
             : '已关闭 Claude 会话出口 IP 锁定（仍保留地区与系统时区一致性保护）'
         );
         this.emitState();
@@ -561,23 +896,83 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
         );
       }
 
+      this.emitState();
       return this.configStore.get();
     });
   }
 
-  public getSnapshot(): AppStateSnapshot {
+  private computeOverallStatus(
+    cfg: AppConfig,
+    channels: Record<PrivateChannelId, ReturnType<PrivateProxyService['channels']['claude']['getState']>>,
+    claudeState: ReturnType<ClaudeGuardController['buildRuntimeState']>,
+    antigravityState: ReturnType<AntigravityGuardController['buildRuntimeState']>
+  ): GuardStatus {
+    const hasClaude = Boolean(cfg.selectedClashNode);
+    const hasAg = Boolean(cfg.antigravityClashNode);
+    if (!hasClaude && !hasAg) {
+      return 'unset';
+    }
+    if (
+      (hasClaude &&
+        (channels.claude.phase === 'error' ||
+          channels.claude.phase === 'recovering' ||
+          Boolean(channels.claude.verificationError) ||
+          Boolean(claudeState.nodeProbeError))) ||
+      (hasAg &&
+        (channels.antigravity.phase === 'error' ||
+          channels.antigravity.phase === 'recovering' ||
+          Boolean(channels.antigravity.verificationError)))
+    ) {
+      return 'error';
+    }
+    if (
+      (hasClaude && (claudeState.isProbingNode || channels.claude.phase === 'starting')) ||
+      (!hasClaude && hasAg && (antigravityState.isProbingNode || channels.antigravity.phase === 'starting')) ||
+      claudeState.verificationFailure !== null
+    ) {
+      return 'checking';
+    }
+    if (hasClaude && !claudeState.threeWayMatched) {
+      return 'mismatch';
+    }
+    return 'ok';
+  }
+
+  private buildCliProtectionState(cfg: AppConfig): CliProtectionState {
+    const inspected = this.cliShims.inspectCommandsStatus({
+      claudeCliEnabled: cfg.claudeCliEnabled,
+      customClaudeDesktopExePath: cfg.claudeExePath,
+      dedicatedCliCommands: cfg.dedicatedCliCommands,
+      activeClaudeCommands: this.cliSessions.getActiveCountsByCommand('claude'),
+      activeDedicatedCommands: this.cliSessions.getActiveCountsByCommand('antigravity'),
+    });
     return {
-      status: this.monitor.getStatus(),
-      isChecking: this.monitor.getIsChecking(),
+      shimsDir: this.cliShims.getShimsDir(),
+      userPathRegistered: this.cliShims.isUserPathRegistered(),
+      pathSyncError: this.cliShims.getPathSyncError(),
+      claudeCli: inspected.claudeCli,
+      dedicatedClis: inspected.dedicatedClis,
+      totalDedicatedActiveSessions: this.cliSessions.getActiveSessionCount('antigravity'),
+    };
+  }
+
+  public getSnapshot(): AppStateSnapshot {
+    const cfg = this.configStore.get();
+    const privateChannels = this.privateProxies.getState();
+    const claudeState = this.claude.buildRuntimeState();
+    const antigravityState = this.antigravity.buildRuntimeState();
+    const cliState = this.buildCliProtectionState(cfg);
+
+    return {
+      status: this.computeOverallStatus(cfg, privateChannels, claudeState, antigravityState),
       isSyncingLocale: this.syncingLocale,
-      config: this.configStore.get(),
+      config: cfg,
       winLocale: { ...this.winLocale },
-      lastProbe: this.monitor.getLastProbe() ? { ...this.monitor.getLastProbe()! } : null,
-      lastError: this.monitor.getLastError(),
       clashInfo: this.clashMonitor.getRuntimeInfo(),
-      privateChannels: this.privateProxies.getState(),
-      claudeState: this.claude.buildRuntimeState(),
-      antigravityState: this.antigravity.buildRuntimeState(),
+      privateChannels,
+      claudeState,
+      antigravityState,
+      cliState,
       updateState: this.updateStateProvider
         ? this.updateStateProvider()
         : createFallbackUpdateStateSnapshot(),
@@ -647,12 +1042,12 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     return this.claude.evaluateSafety(requireDedicatedNode);
   }
 
-  public checkNow(reason?: string): Promise<AppStateSnapshot> {
-    return this.monitor.checkNow(reason);
-  }
-
-  public evaluateStatusOnly(reason?: string): AppStateSnapshot {
-    return this.monitor.evaluateStatusOnly(reason);
+  public evaluateStatusOnly(logReason?: string): AppStateSnapshot {
+    if (logReason) {
+      this.logs.add('info', logReason);
+    }
+    this.emitState();
+    return this.getSnapshot();
   }
 
   public shouldStopClaudeBeforeLocaleChange(
@@ -662,14 +1057,12 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     return this.claude.shouldStopBeforeLocaleChange(targetCode, targetTimeZone);
   }
 
-  public resolveLocaleSyncTarget(targetSource: 'monitor' | 'claude' = 'monitor') {
-    return this.localeSync.resolveLocaleSyncTarget(targetSource);
+  public resolveLocaleSyncTarget(_targetSource?: 'claude') {
+    return this.localeSync.resolveLocaleSyncTarget();
   }
 
-  public syncSystemLocaleToDefault(
-    targetSource: 'monitor' | 'claude' = 'monitor'
-  ): Promise<LocaleSyncResult> {
-    return this.localeSync.syncSystemLocaleToDefault(targetSource);
+  public syncSystemLocaleToClaude(): Promise<LocaleSyncResult> {
+    return this.localeSync.syncSystemLocaleToClaude();
   }
 
   public restoreDefaultChinaLocale(): Promise<LocaleSyncResult> {
@@ -701,10 +1094,55 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     return this.claude.isActiveForUpdateInterlock();
   }
 
-  public resolveUpdateDownloadProxies(
+  public async resolveUpdateDownloadProxies(
     targetUrl?: string
   ): Promise<Array<{ proxyUrl: string | null; label: string }>> {
-    return this.monitor.resolveUpdateDownloadProxies(targetUrl);
+    if (targetUrl) {
+      try {
+        const parsed = new URL(targetUrl);
+        const h = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        if (h === '127.0.0.1' || h === 'localhost' || h === '::1') {
+          return [{ proxyUrl: null, label: '本机回环直连' }];
+        }
+      } catch {
+        // ignore invalid url and fall through
+      }
+    }
+
+    const out: Array<{ proxyUrl: string | null; label: string }> = [];
+    const seen = new Set<string>();
+    const pushUnique = (proxyUrl: string | null, label: string) => {
+      const key = proxyUrl || '__DIRECT__';
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ proxyUrl, label });
+    };
+
+    const clash = this.clashMonitor.getRuntimeInfo();
+    const isClashGlobalDirect = clash.mode?.trim().toLowerCase() === 'direct';
+    if (clash.connected && clash.mixedPort && !isClashGlobalDirect) {
+      pushUnique(
+        `http://127.0.0.1:${clash.mixedPort}`,
+        `Clash 混合端口 (127.0.0.1:${clash.mixedPort})`
+      );
+    }
+    for (const [channel, kernel] of Object.entries(this.privateProxies.getState())) {
+      if (kernel.phase === 'ready' && kernel.port) {
+        pushUnique(`http://127.0.0.1:${kernel.port}`, `${channel} 私有代理端口`);
+      }
+    }
+
+    const sys = await this.getSystemProxyFresh(false);
+    const clashDirectMixedUrl =
+      clash.connected && isClashGlobalDirect && clash.mixedPort
+        ? `http://127.0.0.1:${clash.mixedPort}`
+        : null;
+    if (sys.enabled && sys.proxyUrl && sys.proxyUrl !== clashDirectMixedUrl) {
+      pushUnique(sys.proxyUrl, 'Windows 系统代理');
+    }
+
+    pushUnique(null, '本机直连 / TUN');
+    return out;
   }
 }
 

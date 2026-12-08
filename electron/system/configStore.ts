@@ -2,34 +2,23 @@ import { app } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { AppConfig, ManualProxyProtocol, ProxyMode } from '../../src/shared/types';
-import { getCountryNameZh, isValidIsoCountryCode } from '../../src/shared/countries';
+import {
+  sanitizeDedicatedCliCommandList,
+  validateDedicatedCliCommand,
+} from '../../src/shared/cliCommands';
+import { AppConfig } from '../../src/shared/types';
 
 export const DEFAULT_CONFIG: AppConfig = {
-  defaultCountryCode: null,
-  defaultCountryName: null,
-  proxyMode: 'auto',
-  manualProxy: {
-    protocol: 'http',
-    host: '127.0.0.1',
-    port: 7890,
-  },
   heartbeatIntervalSec: 15,
-  customProbeUrl: '',
   alertSoundEnabled: true,
-  alertOnDisconnect: true,
-  monitorAlertEnabled: false,
   closeToTray: true,
   autoLaunch: false,
-  killProcessesEnabled: true,
-  killOnDisconnect: true,
-  killOnLocaleMismatch: true,
-  protectedProcessPatterns: [],
   selectedClashNode: null,
   selectedClashProfileUid: null,
   selectedClashProfileName: null,
   dedicatedProxyPort: 27897,
   claudeExePath: '',
+  claudeCliEnabled: false,
   claudeExclusiveGuard: true,
   claudeLockExitIp: true,
   claudeForceIpv4: true,
@@ -38,53 +27,46 @@ export const DEFAULT_CONFIG: AppConfig = {
   antigravityClashProfileName: null,
   antigravityDedicatedPort: 27898,
   antigravityExePath: '',
+  dedicatedCliCommands: [],
   autoCheckUpdates: true,
   useUpdateMirrorFallback: true,
 };
 
-function sanitizePatternList(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(trimmed);
+function parseDedicatedCliCommands(raw: unknown, strictValidation: boolean): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    if (strictValidation) {
+      throw new Error('CLI 命令列表格式无效');
     }
+    return [];
   }
-  return out;
+  if (strictValidation) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string') {
+        throw new Error('CLI 命令名称必须为字符串');
+      }
+      const res = validateDedicatedCliCommand(item);
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      if (!seen.has(res.command)) {
+        seen.add(res.command);
+        out.push(res.command);
+      }
+    }
+    return out;
+  }
+  return sanitizeDedicatedCliCommandList(raw);
 }
 
-function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
-  const proxyMode: ProxyMode =
-    raw.proxyMode === 'manual' || raw.proxyMode === 'direct' ? raw.proxyMode : 'auto';
-
-  const rawManual: Partial<AppConfig['manualProxy']> =
-    raw.manualProxy && typeof raw.manualProxy === 'object' ? raw.manualProxy : {};
-  const protocol: ManualProxyProtocol = rawManual.protocol === 'socks5' ? 'socks5' : 'http';
-  const host =
-    typeof rawManual.host === 'string' && rawManual.host.trim()
-      ? rawManual.host.trim()
-      : DEFAULT_CONFIG.manualProxy.host;
-  const portNum = Number(rawManual.port);
-  const port =
-    Number.isFinite(portNum) && portNum >= 1 && portNum <= 65535
-      ? Math.round(portNum)
-      : DEFAULT_CONFIG.manualProxy.port;
-
+function normalizeConfig(raw: Partial<AppConfig>, strictValidation = false): AppConfig {
   const hbNum = Number(raw.heartbeatIntervalSec);
   const heartbeatIntervalSec =
     Number.isFinite(hbNum) && hbNum >= 0
       ? Math.round(hbNum)
       : DEFAULT_CONFIG.heartbeatIntervalSec;
-
-  const normalizedCode = isValidIsoCountryCode(raw.defaultCountryCode)
-    ? raw.defaultCountryCode.trim().toUpperCase()
-    : null;
 
   const selectedClashNode =
     typeof raw.selectedClashNode === 'string' && raw.selectedClashNode.trim()
@@ -113,6 +95,11 @@ function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
 
   const claudeExePath =
     typeof raw.claudeExePath === 'string' ? raw.claudeExePath.trim() : '';
+
+  const claudeCliEnabled =
+    typeof raw.claudeCliEnabled === 'boolean'
+      ? raw.claudeCliEnabled
+      : DEFAULT_CONFIG.claudeCliEnabled;
 
   const claudeExclusiveGuard =
     typeof raw.claudeExclusiveGuard === 'boolean'
@@ -155,11 +142,16 @@ function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
       : DEFAULT_CONFIG.antigravityDedicatedPort;
 
   if (antigravityDedicatedPort === dedicatedProxyPort) {
-    throw new Error('Claude 与 Antigravity 必须使用不同的专属端口');
+    throw new Error('Claude 与专属代理通道必须使用不同的本地端口');
   }
 
   const antigravityExePath =
     typeof raw.antigravityExePath === 'string' ? raw.antigravityExePath.trim() : '';
+
+  const dedicatedCliCommands = parseDedicatedCliCommands(
+    raw.dedicatedCliCommands,
+    strictValidation
+  );
 
   const autoCheckUpdates =
     typeof raw.autoCheckUpdates === 'boolean'
@@ -172,46 +164,21 @@ function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
       : DEFAULT_CONFIG.useUpdateMirrorFallback;
 
   return {
-    defaultCountryCode: normalizedCode,
-    defaultCountryName: normalizedCode ? getCountryNameZh(normalizedCode) : null,
-    proxyMode,
-    manualProxy: { protocol, host, port },
     heartbeatIntervalSec,
-    customProbeUrl: typeof raw.customProbeUrl === 'string' ? raw.customProbeUrl.trim() : '',
     alertSoundEnabled:
       typeof raw.alertSoundEnabled === 'boolean'
         ? raw.alertSoundEnabled
         : DEFAULT_CONFIG.alertSoundEnabled,
-    alertOnDisconnect:
-      typeof raw.alertOnDisconnect === 'boolean'
-        ? raw.alertOnDisconnect
-        : DEFAULT_CONFIG.alertOnDisconnect,
-    monitorAlertEnabled:
-      typeof raw.monitorAlertEnabled === 'boolean'
-        ? raw.monitorAlertEnabled
-        : DEFAULT_CONFIG.monitorAlertEnabled,
     closeToTray:
       typeof raw.closeToTray === 'boolean' ? raw.closeToTray : DEFAULT_CONFIG.closeToTray,
     autoLaunch:
       typeof raw.autoLaunch === 'boolean' ? raw.autoLaunch : DEFAULT_CONFIG.autoLaunch,
-    killProcessesEnabled:
-      typeof raw.killProcessesEnabled === 'boolean'
-        ? raw.killProcessesEnabled
-        : DEFAULT_CONFIG.killProcessesEnabled,
-    killOnDisconnect:
-      typeof raw.killOnDisconnect === 'boolean'
-        ? raw.killOnDisconnect
-        : DEFAULT_CONFIG.killOnDisconnect,
-    killOnLocaleMismatch:
-      typeof raw.killOnLocaleMismatch === 'boolean'
-        ? raw.killOnLocaleMismatch
-        : DEFAULT_CONFIG.killOnLocaleMismatch,
-    protectedProcessPatterns: sanitizePatternList(raw.protectedProcessPatterns),
     selectedClashNode,
     selectedClashProfileUid,
     selectedClashProfileName,
     dedicatedProxyPort,
     claudeExePath,
+    claudeCliEnabled,
     claudeExclusiveGuard,
     claudeLockExitIp,
     claudeForceIpv4,
@@ -220,6 +187,7 @@ function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
     antigravityClashProfileName,
     antigravityDedicatedPort,
     antigravityExePath,
+    dedicatedCliCommands,
     autoCheckUpdates,
     useUpdateMirrorFallback,
   };
@@ -241,7 +209,7 @@ export class ConfigStore {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('配置文件必须包含配置对象');
     }
-    return normalizeConfig(parsed);
+    return normalizeConfig(parsed, false);
   }
 
   public get(): AppConfig {
@@ -256,25 +224,30 @@ export class ConfigStore {
   }
 
   public preview(partial: Partial<AppConfig>): AppConfig {
-    return normalizeConfig({
-      ...this.config,
-      ...partial,
-      manualProxy: {
-        ...this.config.manualProxy,
-        ...(partial.manualProxy || {}),
+    if (partial.dedicatedCliCommands !== undefined) {
+      parseDedicatedCliCommands(partial.dedicatedCliCommands, true);
+    }
+    return normalizeConfig(
+      {
+        ...this.config,
+        ...partial,
+        dedicatedCliCommands:
+          partial.dedicatedCliCommands !== undefined
+            ? partial.dedicatedCliCommands
+            : this.config.dedicatedCliCommands,
       },
-      protectedProcessPatterns:
-        partial.protectedProcessPatterns !== undefined
-          ? partial.protectedProcessPatterns
-          : this.config.protectedProcessPatterns,
-    });
+      true
+    );
   }
 
   private save(config: AppConfig): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temporaryPath, JSON.stringify(config, null, 2), { encoding: 'utf-8', flag: 'wx' });
+      fs.writeFileSync(temporaryPath, JSON.stringify(config, null, 2), {
+        encoding: 'utf-8',
+        flag: 'wx',
+      });
       fs.renameSync(temporaryPath, this.filePath);
     } finally {
       fs.rmSync(temporaryPath, { force: true });

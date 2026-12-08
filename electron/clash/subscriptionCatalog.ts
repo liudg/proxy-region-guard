@@ -240,13 +240,24 @@ export class SubscriptionCatalog {
         const hosts = object(document.hosts);
         const dns = object(document.dns);
         const uid = String(item.uid);
+        const nonSelectableTypes = new Set([
+          'direct',
+          'reject',
+          'reject-drop',
+          'pass',
+          'dns',
+          'compatible',
+        ]);
+        const selectableNodes = [...nodes].filter(
+          ([, proxy]) => !nonSelectableTypes.has(String(proxy.type || '').toLowerCase())
+        );
         const group: ClashProfileGroupOption = {
           uid,
           name,
           type: String(item.type),
           isActive: current.has(uid),
-          nodeCount: nodes.size,
-          nodes: [...nodes].map(([nodeName, proxy]) => ({
+          nodeCount: selectableNodes.length,
+          nodes: selectableNodes.map(([nodeName, proxy]) => ({
             name: nodeName,
             type: String(proxy.type),
             isGroup: false,

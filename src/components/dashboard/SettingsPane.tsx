@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Activity,
   AlertTriangle,
   Check,
   ExternalLink,
@@ -8,34 +7,20 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react';
-import { AppConfig, ProxyMode, UpdateStateSnapshot } from '../../shared/types';
+import { AppConfig, UpdateStateSnapshot } from '../../shared/types';
 import { FeedbackMessage, formatTime } from './dashboardTypes';
 import { UpdateReleaseCard } from './UpdateReleaseCard';
 
 export interface SettingsPaneProps {
   config: AppConfig;
   updateState: UpdateStateSnapshot;
-  displayedProxyMode: ProxyMode;
-  manualProto: 'http' | 'socks5';
-  manualHost: string;
-  manualPort: string;
-  customProbe: string;
-  probeUrlErr: string | null;
   hasNewUpdate: boolean;
   isUpdateBusy: boolean;
   isApplyingUpdate: boolean;
   pendingUpdateConfirm: boolean;
   isClaudeActiveForUpdate: boolean;
   updateFeedback: FeedbackMessage | null;
-  onSwitchNonManualMode: (mode: 'auto' | 'direct') => void;
-  onSelectManualMode: () => void;
-  onChangeManualProto: (proto: 'http' | 'socks5') => void;
-  onChangeManualHost: (host: string) => void;
-  onChangeManualPort: (port: string) => void;
-  onSaveManualProxy: () => void;
   onUpdateConfig: (partial: Partial<AppConfig>) => void;
-  onChangeCustomProbe: (url: string) => void;
-  onSaveCustomProbe: () => void;
   onOpenReleasePage: () => void;
   onCheckForUpdates: () => void;
   onDownloadUpdate: () => void;
@@ -47,27 +32,13 @@ export interface SettingsPaneProps {
 export const SettingsPane: React.FC<SettingsPaneProps> = ({
   config,
   updateState,
-  displayedProxyMode,
-  manualProto,
-  manualHost,
-  manualPort,
-  customProbe,
-  probeUrlErr,
   hasNewUpdate,
   isUpdateBusy,
   isApplyingUpdate,
   pendingUpdateConfirm,
   isClaudeActiveForUpdate,
   updateFeedback,
-  onSwitchNonManualMode,
-  onSelectManualMode,
-  onChangeManualProto,
-  onChangeManualHost,
-  onChangeManualPort,
-  onSaveManualProxy,
   onUpdateConfig,
-  onChangeCustomProbe,
-  onSaveCustomProbe,
   onOpenReleasePage,
   onCheckForUpdates,
   onDownloadUpdate,
@@ -77,148 +48,19 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 }) => {
   return (
     <div className="tab-pane">
-      {/* 1. 实时监控专属设置（检测通道模式 + 监控异常告警） */}
-      <section className="panel-card">
-        <div className="panel-card-header">
-          <div className="panel-title">
-            <Activity size={15} />
-            <span>实时监控设置（通道与告警）</span>
-          </div>
-          <span className="mini-badge neutral">仅作用于实时监控</span>
-        </div>
-
-        <div className="radio-group">
-          <label
-            className={`radio-card ${displayedProxyMode === 'auto' ? 'selected' : ''}`}
-          >
-            <input
-              type="radio"
-              name="proxyMode"
-              checked={displayedProxyMode === 'auto'}
-              onChange={() => onSwitchNonManualMode('auto')}
-            />
-            <div>
-              <strong>自动识别 Clash 选中通道（推荐）</strong>
-              <p>优先跟随 Clash Verge，未连接时回退系统代理或直连</p>
-            </div>
-          </label>
-
-          <label
-            className={`radio-card ${
-              displayedProxyMode === 'manual' ? 'selected' : ''
-            }`}
-          >
-            <input
-              type="radio"
-              name="proxyMode"
-              checked={displayedProxyMode === 'manual'}
-              onChange={onSelectManualMode}
-            />
-            <div>
-              <strong>手动指定本地代理端口</strong>
-              <p>固定使用自定义 HTTP / SOCKS5 代理检测</p>
-            </div>
-          </label>
-
-          {displayedProxyMode === 'manual' && (
-            <div className="manual-proxy-form">
-              <select
-                value={manualProto}
-                onChange={(e) =>
-                  onChangeManualProto(e.target.value as 'http' | 'socks5')
-                }
-              >
-                <option value="http">HTTP</option>
-                <option value="socks5">SOCKS5</option>
-              </select>
-              <input
-                type="text"
-                value={manualHost}
-                onChange={(e) => onChangeManualHost(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') onSaveManualProxy();
-                }}
-                placeholder="127.0.0.1"
-              />
-              <input
-                type="number"
-                className="port-input"
-                value={manualPort}
-                onChange={(e) => onChangeManualPort(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') onSaveManualProxy();
-                }}
-                placeholder="7890"
-              />
-              <button className="btn-save-inline" onClick={onSaveManualProxy}>
-                {config.proxyMode === 'manual' ? '保存重测' : '启用并重测'}
-              </button>
-            </div>
-          )}
-
-          <label
-            className={`radio-card ${
-              displayedProxyMode === 'direct' ? 'selected' : ''
-            }`}
-          >
-            <input
-              type="radio"
-              name="proxyMode"
-              checked={displayedProxyMode === 'direct'}
-              onChange={() => onSwitchNonManualMode('direct')}
-            />
-            <div>
-              <strong>强制纯网卡直连（仅限全局 TUN 模式）</strong>
-              <p>忽略系统代理，直接检测默认网卡出口</p>
-            </div>
-          </label>
-        </div>
-
-        <div className="setting-row">
-          <div>
-            <strong>实时监控异常弹窗告警</strong>
-            <p>出口地区/时区不符或触发联动强杀时置顶提醒</p>
-          </div>
-          <input
-            type="checkbox"
-            className="toggle-switch"
-            checked={config.monitorAlertEnabled}
-            onChange={(e) =>
-              onUpdateConfig({ monitorAlertEnabled: e.target.checked })
-            }
-          />
-        </div>
-
-        <div className="setting-row no-border-bottom">
-          <div>
-            <strong>实时监控断连或超时报警</strong>
-            <p>代理连接失败或节点超时时弹窗（需开启上方告警）</p>
-          </div>
-          <input
-            type="checkbox"
-            className="toggle-switch"
-            disabled={!config.monitorAlertEnabled}
-            checked={config.alertOnDisconnect}
-            onChange={(e) =>
-              onUpdateConfig({ alertOnDisconnect: e.target.checked })
-            }
-          />
-        </div>
-      </section>
-
-      {/* 2. 软件全局通用设置 */}
+      {/* 1. 软件全局通用设置 */}
       <section className="panel-card">
         <div className="panel-card-header">
           <div className="panel-title">
             <Settings size={15} />
-            <span>软件全局通用设置</span>
+            <span>通用与后台运行</span>
           </div>
         </div>
 
         <div className="setting-row">
           <div>
-            <strong>运行期后台巡检间隔</strong>
-            <p>定时复核出口 IP 漂移（作用于 Claude 与实时监控）</p>
+            <strong>Claude 运行期出口巡检间隔</strong>
+            <p>Claude 桌面或 CLI 运行期间定时复核出口 IP 与地区一致性</p>
           </div>
           <select
             className="compact-select"
@@ -227,7 +69,6 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               onUpdateConfig({ heartbeatIntervalSec: Number(e.target.value) })
             }
           >
-            <option value={0}>仅本地事件触发</option>
             <option value={5}>每 5 秒</option>
             <option value={10}>每 10 秒</option>
             <option value={15}>每 15 秒 (推荐)</option>
@@ -239,7 +80,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
         <div className="setting-row">
           <div>
             <strong>异常警告提示音</strong>
-            <p>触发置顶告警弹窗时播放声音提醒</p>
+            <p>触发安全保护熔断或系统警告弹窗时播放声音提醒</p>
           </div>
           <input
             type="checkbox"
@@ -254,7 +95,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
         <div className="setting-row">
           <div>
             <strong>关闭窗口时最小化到托盘</strong>
-            <p>开启时隐藏窗口，关闭时销毁窗口；后台代理和安全检查持续运行</p>
+            <p>隐藏主面板后，后台专属代理、CLI 接管与安全守护持续运行</p>
           </div>
           <input
             type="checkbox"
@@ -264,10 +105,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
           />
         </div>
 
-        <div className="setting-row">
+        <div className="setting-row no-border-bottom">
           <div>
             <strong>开机自动启动</strong>
-            <p>登录 Windows 时静默启动并驻留托盘</p>
+            <p>登录 Windows 时静默启动并驻留任务栏托盘</p>
           </div>
           <input
             type="checkbox"
@@ -276,33 +117,9 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
             onChange={(e) => onUpdateConfig({ autoLaunch: e.target.checked })}
           />
         </div>
-
-        <div className="custom-probe-box">
-          <label>自定义探测 URL（留空默认 Cloudflare / AWS 探测源）：</label>
-          <div className="custom-probe-row">
-            <input
-              type="text"
-              value={customProbe}
-              onChange={(e) => onChangeCustomProbe(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') onSaveCustomProbe();
-              }}
-              placeholder="例如 https://cp.cloudflare.com/cdn-cgi/trace"
-            />
-            <button className="btn-save-inline" onClick={onSaveCustomProbe}>
-              应用
-            </button>
-          </div>
-          {probeUrlErr && (
-            <div className="pattern-hint err">
-              <AlertTriangle size={12} />
-              <span>{probeUrlErr}</span>
-            </div>
-          )}
-        </div>
       </section>
 
-      {/* 3. 版本与自动更新设置 */}
+      {/* 2. 版本与自动更新设置 */}
       <section
         className={`panel-card update-card ${
           updateState.status === 'downloaded' || updateState.status === 'applying'
@@ -347,9 +164,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
         <div className="update-meta-summary">
           <span>
-            当前版本 <strong>v{updateState.currentVersion}</strong> · Electron{' '}
-            {updateState.electronVersion}
-            {!updateState.isPackaged && ' · 源码运行模式'}
+            当前版本 <strong>v{updateState.currentVersion}</strong>
           </span>
           {updateState.lastCheckedAt && (
             <span className="update-last-checked">

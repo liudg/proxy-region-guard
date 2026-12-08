@@ -60,22 +60,22 @@ export const UpdateReleaseCard: React.FC<UpdateReleaseCardProps> = ({
         </div>
         <div className="update-badges-row">
           {!updateState.isPackaged ? (
-            <span className="update-tag source-mode">🛠️ 源码模式 · 仅提示</span>
+            <span className="update-tag source-mode">仅提示新版本</span>
           ) : (
             updateState.deliveryMode && (
               <span className="update-tag mode">
                 {updateState.deliveryMode === 'asar'
-                  ? `⚡ 增量热更 · ${formatBytes(updateState.downloadTotalBytes)}${
-                      updateState.includeMmdbUpdate ? ' (含新离线库)' : ''
+                  ? `⚡ 增量更新 · ${formatBytes(updateState.downloadTotalBytes)}${
+                      updateState.includeMmdbUpdate ? ' (含新地区库)' : ''
                     }`
-                  : `📦 完整包 · ${formatBytes(updateState.downloadTotalBytes)}`}
+                  : `📦 完整安装包 · ${formatBytes(updateState.downloadTotalBytes)}`}
               </span>
             )
           )}
           {updateState.signatureVerified && (
             <span className="update-tag verified">
               <ShieldCheck size={11} />
-              <span>Ed25519 已验签</span>
+              <span>官方签名已验证</span>
             </span>
           )}
         </div>

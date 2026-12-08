@@ -611,6 +611,10 @@ async function main() {
       'utf-8'
     );
 
+    const shimTemplateSrc = path.join(rootDir, 'dist-electron', 'guard-cli-shim.exe');
+    if (!fs.existsSync(shimTemplateSrc)) {
+      throw new Error(`未找到编译后的 CLI 命令垫片模板: ${shimTemplateSrc}`);
+    }
     fs.copyFileSync(
       path.join(rootDir, 'dist-electron', 'main.js'),
       path.join(stageAsarSrcDir, 'dist-electron', 'main.js')
@@ -618,6 +622,10 @@ async function main() {
     fs.copyFileSync(
       path.join(rootDir, 'dist-electron', 'preload.js'),
       path.join(stageAsarSrcDir, 'dist-electron', 'preload.js')
+    );
+    fs.copyFileSync(
+      shimTemplateSrc,
+      path.join(stageAsarSrcDir, 'dist-electron', 'guard-cli-shim.exe')
     );
     copyDirFiltered(path.join(rootDir, 'dist'), path.join(stageAsarSrcDir, 'dist'));
 

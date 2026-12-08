@@ -5,21 +5,26 @@ import {
   ClaudeRuntimeState,
   ProbeResult,
 } from '../../src/shared/types';
+import { getCountryNameZh } from '../../src/shared/countries';
 import { normalizeIpAddress } from '../../src/shared/probeValidation';
 import { isWindowsLocaleReadable } from '../../src/shared/timezones';
+import { CliLeaseAcquireDecision, CliLeaseAcquireInput } from '../cli';
 import {
-  assertProcessesStopped,
-  CLAUDE_DESKTOP_PROCESS_PATTERNS,
-  countRunningClaudeProcesses,
+  CLAUDE_DESKTOP_HELPER_PATTERNS,
   createUnreadableWindowsLocaleState,
   detectClaudeInstallation,
+  inspectClaudeProcesses,
   markClaudeLaunchedByGuard,
+  mergeKillReports,
   ProcessKillReport,
   readWindowsLocaleState,
-  terminateClaudeProcessesSync,
+  terminateClaudeDesktopProcessesSync,
+  terminateProcessesByPids,
+  terminateProtectedProcesses,
 } from '../system';
 import { CLAUDE_MAX_RUNTIME_POLL_SEC } from '../probe';
 import { ClaudeSafetyCheck } from './alertBuilder';
+import { validateClaudeCliExternalSettingsReadOnly } from './claudeCliEnvInspector';
 import { ClaudeNodeProbeRunner } from './claudeNodeProbeRunner';
 import {
   ClaudeSessionSupervisorHost,
@@ -45,20 +50,73 @@ import { PrivateChannelCoordinator } from './privateChannelCoordinator';
 export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   public detectedExe: string | null = null;
   public installType: ClaudeRuntimeState['installType'] = 'not-found';
-  public running = false;
-  public processCount = 0;
-  public runningPids: number[] = [];
-  public authorizedSession = false;
+  public desktopRunning = false;
+  public desktopProcessCount = 0;
+  public desktopPids: number[] = [];
+  public desktopHelperPids: number[] = [];
+  public desktopAuthorized = false;
+  public unmanagedCliPids: Array<{ pid: number; label: string }> = [];
+
   public sessionInitialIp: string | null = null;
+
+  public get running(): boolean {
+    const cliCount = this.ctx.cliSessions.getActiveSessionCount('claude');
+    const externalCount = this.ctx.configStore.get().claudeExclusiveGuard
+      ? 0
+      : this.unmanagedCliPids.length;
+    return this.desktopRunning || cliCount > 0 || externalCount > 0;
+  }
+
+  public set running(value: boolean) {
+    this.desktopRunning = value;
+    if (value && this.desktopProcessCount === 0) {
+      this.desktopProcessCount = 1;
+    } else if (!value) {
+      this.desktopProcessCount = 0;
+      this.desktopPids = [];
+    }
+  }
+
+  public get authorizedSession(): boolean {
+    return (
+      this.desktopAuthorized ||
+      this.ctx.cliSessions.getActiveSessionCount('claude') > 0
+    );
+  }
+
+  public set authorizedSession(value: boolean) {
+    this.desktopAuthorized = value;
+  }
+
+  public get processCount(): number {
+    const cliCount = this.ctx.cliSessions.getActiveSessionCount('claude');
+    const externalCount = this.ctx.configStore.get().claudeExclusiveGuard
+      ? 0
+      : this.unmanagedCliPids.length;
+    return this.desktopProcessCount + cliCount + externalCount;
+  }
+
+  public set processCount(value: number) {
+    this.desktopProcessCount = Math.max(0, value);
+  }
 
   public fastCheckTicks = 0;
   public externalBaselinePending = false;
   public externalBaselineMinSeq = 0;
-  public seenRunningSinceAuth = false;
+  public seenDesktopSinceAuth = false;
   public launchGraceUntil = 0;
 
   private switchingCount = 0;
+  private routingEpoch = 0;
+  private watchLoopSeq = 0;
+  private activeTerminateCount = 0;
+  private exitKillPending = false;
+  private lastFailedKillAlertKey = '';
+  private lastFailedKillAlertAt = 0;
+  private lastProcessInspectErrorAt = 0;
   private safetyKillPromise: Promise<boolean> | null = null;
+  private readonly inFlightTerminations = new Set<Promise<unknown>>();
+  private cliAcquireQueue: Promise<unknown> = Promise.resolve();
   private readonly verificationRecovery: ClaudeVerificationRecovery;
   private readonly prober: ClaudeNodeProbeRunner;
 
@@ -135,12 +193,332 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     );
 
     this.ctx.killQueue.setAfterKillHook(async () => {
-      const claudeNow = await countRunningClaudeProcesses(true);
-      this.running = claudeNow.running;
-      this.processCount = claudeNow.count;
-      this.runningPids = claudeNow.pids;
-      this.fastCheckTicks = 0;
+      await this.refreshLiveProcessState();
     });
+  }
+
+  public bumpRoutingEpoch(reason: string): void {
+    this.routingEpoch++;
+    this.ctx.cliSessions.abortInFlightAcquires(reason);
+  }
+
+  public getRoutingEpoch(): number {
+    return this.routingEpoch;
+  }
+
+  public recordProcessInspectionFailure(reason: string): void {
+    const now = Date.now();
+    if (now - this.lastProcessInspectErrorAt >= 15000) {
+      this.lastProcessInspectErrorAt = now;
+      this.ctx.logs.add('warn', `Claude 进程巡检暂不可用，稍后自动重试：${reason}`);
+    }
+    if (this.running) {
+      this.recordVerificationFailure(`进程枚举异常：${reason}`);
+    }
+  }
+
+  public shouldSuppressFailedKillAlert(
+    alertType: string,
+    failedPids: readonly number[]
+  ): boolean {
+    if (failedPids.length === 0) return false;
+    const key = `${alertType}:${[...failedPids].sort((a, b) => a - b).join(',')}`;
+    const now = Date.now();
+    if (key === this.lastFailedKillAlertKey && now - this.lastFailedKillAlertAt < 30000) {
+      return true;
+    }
+    this.lastFailedKillAlertKey = key;
+    this.lastFailedKillAlertAt = now;
+    return false;
+  }
+
+  public recomputeCompositeSessionFlags(): void {
+    // running / authorizedSession / processCount 由动态 getter 实时聚合，无需缓存同步
+  }
+
+  public handleCliSessionsChanged(): void {
+    const nowRunning = this.running;
+    if (!nowRunning && !this.desktopAuthorized && Date.now() > this.launchGraceUntil) {
+      this.unsetAuthLock();
+    } else if (nowRunning) {
+      if (!this.claudeHeartbeatTimer && this.verificationRecovery.snapshot === null) {
+        this.syncHeartbeatSchedule();
+      }
+    } else {
+      this.clearHeartbeatTimer();
+    }
+  }
+
+  /**
+   * 终端 claude CLI 启动前门禁校验与会话租约签发（Fail-Closed）
+   */
+  public acquireCliLease(input: CliLeaseAcquireInput): Promise<CliLeaseAcquireDecision> {
+    if (input.signal?.aborted) {
+      return Promise.resolve({ ok: false, error: '终端已取消启动请求' });
+    }
+    const run = (): Promise<CliLeaseAcquireDecision> => {
+      if (input.signal?.aborted) {
+        return Promise.resolve({ ok: false, error: '终端已取消启动请求' });
+      }
+      return this.acquireCliLeaseInternal(input);
+    };
+    const queuedTask = this.cliAcquireQueue.then(run, run);
+    this.cliAcquireQueue = queuedTask.then(
+      () => undefined,
+      () => undefined
+    );
+    if (!input.signal) {
+      return queuedTask;
+    }
+    return new Promise<CliLeaseAcquireDecision>((resolve) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ ok: false, error: '终端已取消启动请求' });
+      };
+      input.signal.addEventListener('abort', onAbort, { once: true });
+      queuedTask.then(
+        (res) => {
+          input.signal.removeEventListener('abort', onAbort);
+          if (!settled) {
+            settled = true;
+            resolve(res);
+          }
+        },
+        (err) => {
+          input.signal.removeEventListener('abort', onAbort);
+          if (!settled) {
+            settled = true;
+            const detail = err instanceof Error ? err.message : String(err);
+            resolve({ ok: false, error: detail });
+          }
+        }
+      );
+    });
+  }
+
+  private async acquireCliLeaseInternal(
+    input: CliLeaseAcquireInput
+  ): Promise<CliLeaseAcquireDecision> {
+    await this.waitForInFlightTermination(input.signal);
+    if (
+      input.signal?.aborted ||
+      this.ctx.isStopped() ||
+      !this.ctx.isStarted() ||
+      this.ctx.isPreparingForUpdate()
+    ) {
+      return { ok: false, error: '代理地区卫士正在停止、更新或尚未初始化完成' };
+    }
+    const epochAtStart = this.routingEpoch;
+    const initialCfg = this.ctx.configStore.get();
+    if (!initialCfg.claudeCliEnabled) {
+      return {
+        ok: false,
+        error: '尚未开启「终端 claude 命令守护」，请先在代理地区卫士【Claude 守护】页开启该开关',
+      };
+    }
+    if (
+      this.switchingCount > 0 ||
+      this.ctx.isSyncingLocale() ||
+      this.ctx.hasActiveApplicationChanges()
+    ) {
+      return {
+        ok: false,
+        error: 'Claude 专属代理节点、配置或系统时区正在变更，请稍后重试',
+      };
+    }
+    if (!initialCfg.selectedClashNode) {
+      return {
+        ok: false,
+        error: '尚未选择 Claude 专属代理节点，请先在代理地区卫士中选择节点',
+      };
+    }
+
+    const extSettingsErr = validateClaudeCliExternalSettingsReadOnly(
+      input,
+      initialCfg.dedicatedProxyPort
+    );
+    if (extSettingsErr) {
+      this.ctx.logs.add('danger', `拦截终端 ${input.command} 启动：${extSettingsErr}`);
+      this.ctx.emitState();
+      return { ok: false, error: `启动被拦截：${extSettingsErr}` };
+    }
+
+    const checkAcquireStillValid = (): string | null => {
+      if (input.signal?.aborted) {
+        return '终端已取消启动请求';
+      }
+      if (this.ctx.isStopped() || !this.ctx.isStarted() || this.ctx.isPreparingForUpdate()) {
+        return '代理地区卫士正在停止或应用更新，已中止启动';
+      }
+      if (
+        this.routingEpoch !== epochAtStart ||
+        this.switchingCount > 0 ||
+        this.ctx.isSyncingLocale() ||
+        this.ctx.hasActiveApplicationChanges()
+      ) {
+        return 'Claude 代理路由或系统时区在校验期间发生变更，已阻断启动，请重试';
+      }
+      const curCfg = this.ctx.configStore.get();
+      if (!curCfg.claudeCliEnabled) {
+        return '校验期间已关闭「终端 claude 命令守护」，已阻断启动';
+      }
+      if (
+        curCfg.selectedClashNode !== initialCfg.selectedClashNode ||
+        curCfg.selectedClashProfileUid !== initialCfg.selectedClashProfileUid ||
+        curCfg.dedicatedProxyPort !== initialCfg.dedicatedProxyPort ||
+        curCfg.claudeForceIpv4 !== initialCfg.claudeForceIpv4
+      ) {
+        return '校验期间 Claude 专属节点或端口配置已变更，请重新执行命令';
+      }
+      const kernel = this.ctx.privateProxies.channels.claude;
+      if (
+        kernel.isTrafficQuarantined() ||
+        kernel.getState().phase !== 'ready' ||
+        kernel.getState().port !== curCfg.dedicatedProxyPort
+      ) {
+        return 'Claude 专属代理端口当前处于封锁或未就绪状态，已阻断启动';
+      }
+      return null;
+    };
+
+    const bindRes = await this.channels.ensurePrivateChannelReadyForLaunch(
+      'claude',
+      input.signal
+    );
+    if (input.signal?.aborted) {
+      return { ok: false, error: '终端已取消启动请求' };
+    }
+    if (!bindRes.ok) {
+      const msg = `无法建立节点 [${initialCfg.selectedClashNode}] 的专属代理端口 (${
+        bindRes.error || '端口未监听'
+      })`;
+      this.ctx.logs.add('danger', `拦截终端 ${input.command} 启动：${msg}`);
+      this.ctx.emitState();
+      return { ok: false, error: msg };
+    }
+    const postBindInvalid = checkAcquireStillValid();
+    if (postBindInvalid) {
+      return { ok: false, error: postBindInvalid };
+    }
+
+    const kernelGenBeforeProbe = this.ctx.privateProxies.channels.claude.getState().generation;
+
+    try {
+      this.ctx.setWinLocale(
+        await readWindowsLocaleState({
+          ...this.ctx.getLocaleReadOptions(),
+          signal: input.signal,
+        })
+      );
+    } catch (err) {
+      if (input.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return { ok: false, error: '终端已取消启动请求' };
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      this.ctx.setWinLocale(
+        createUnreadableWindowsLocaleState(detail, this.ctx.getWinLocale())
+      );
+      const msg = `无法读取系统时区或区域（${detail}）`;
+      this.ctx.logs.add('danger', `拦截终端 ${input.command} 启动：${msg}`);
+      this.ctx.emitState();
+      return { ok: false, error: msg };
+    }
+    const postLocaleInvalid = checkAcquireStillValid();
+    if (postLocaleInvalid) {
+      return { ok: false, error: postLocaleInvalid };
+    }
+
+    // 每次启动严格 Claude CLI 均必须执行在本次请求发起后启动的实时出口与 claude.ai 回显探测，绝不复用旧探测缓存
+    const minRequiredProbeSeq = this.prober.probeSeq + 1;
+    await this.probeNodeNow(
+      `终端 ${input.command} CLI 启动前三重安全校验`,
+      true,
+      input.signal
+    );
+    if (!input.signal?.aborted && this.prober.probeSeq < minRequiredProbeSeq) {
+      await this.probeNodeNow(
+        `终端 ${input.command} CLI 启动前三重安全校验`,
+        true,
+        input.signal
+      );
+    }
+
+    const postProbeInvalid = checkAcquireStillValid();
+    if (postProbeInvalid) {
+      return { ok: false, error: postProbeInvalid };
+    }
+    if (
+      this.ctx.privateProxies.channels.claude.getState().generation !== kernelGenBeforeProbe
+    ) {
+      return {
+        ok: false,
+        error: 'Claude 专属内核世代已刷新，请重新执行命令以完成最新出口校验',
+      };
+    }
+
+    const latestCfg = this.ctx.configStore.get();
+    const preState = this.buildRuntimeState();
+    const probedClaudeIp = normalizeIpAddress(this.getNodeProbe()?.claudeTraceIp);
+    if (!preState.envReady || !preState.proxyCountryCode || !probedClaudeIp) {
+      const reason = preState.guardBlockReason || '未获取到有效的 Claude 出口 IP';
+      this.ctx.logs.add('danger', `拦截终端 ${input.command} 启动：${reason}`);
+      this.ctx.emitState();
+      if (this.running) {
+        await this.enforceRunningSafety(`终端 ${input.command} CLI 启动前检出运行环境违规`);
+      }
+      return { ok: false, error: `启动被拦截：${reason}` };
+    }
+
+    if (
+      this.running &&
+      latestCfg.claudeLockExitIp &&
+      this.sessionInitialIp &&
+      this.sessionInitialIp !== probedClaudeIp
+    ) {
+      await this.enforceRunningSafety(`终端 ${input.command} CLI 启动前检测到出口 IP 漂移`);
+      return {
+        ok: false,
+        error: `启动被拦截：出口 IP 已从 ${this.sessionInitialIp} 漂移至 ${probedClaudeIp}`,
+      };
+    }
+
+    if (!this.evaluateSafety(true).safe) {
+      const safetyCheck = this.evaluateSafety(true);
+      if (this.running) {
+        await this.enforceRunningSafety(`终端 ${input.command} CLI 启动前安全复核未通过`);
+      }
+      return { ok: false, error: `启动被拦截：${safetyCheck.reason}` };
+    }
+
+    const finalInvalid = checkAcquireStillValid();
+    if (finalInvalid) {
+      return { ok: false, error: finalInvalid };
+    }
+
+    const effectiveLockedIp = this.sessionInitialIp || probedClaudeIp;
+    this.sessionInitialIp = effectiveLockedIp;
+    this.externalBaselinePending = false;
+    this.externalBaselineMinSeq = 0;
+    markClaudeLaunchedByGuard(latestCfg.dedicatedProxyPort);
+
+    const proxyCountryName =
+      preState.proxyCountryName || getCountryNameZh(preState.proxyCountryCode);
+    const ipLockTag = latestCfg.claudeLockExitIp
+      ? `🔒 ${effectiveLockedIp}`
+      : `出口 ${effectiveLockedIp}`;
+    this.ctx.logs.add(
+      'success',
+      `终端 ${input.command} CLI 三重校验通过，已接入专属通道 (127.0.0.1:${latestCfg.dedicatedProxyPort} · ${proxyCountryName} · ${ipLockTag})`
+    );
+    this.ctx.emitState();
+
+    return {
+      ok: true,
+      port: latestCfg.dedicatedProxyPort,
+      strict: true,
+    };
   }
 
   private async refreshWinLocaleForRecovery(signal: AbortSignal): Promise<void> {
@@ -153,7 +531,10 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       return;
     }
     try {
-      const fresh = await readWindowsLocaleState({ signal });
+      const fresh = await readWindowsLocaleState({
+        ...this.ctx.getLocaleReadOptions(),
+        signal,
+      });
       if (this.ctx.isStopped() || signal.aborted || this.ctx.isSyncingLocale()) return;
       this.ctx.setWinLocale(fresh);
       this.ctx.logs.add(
@@ -176,6 +557,8 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   private getPolicySnapshotInput(
     cfg: AppConfig = this.ctx.configStore.get()
   ): ClaudePolicySnapshotInput {
+    this.recomputeCompositeSessionFlags();
+    const cliCount = this.ctx.cliSessions.getActiveSessionCount('claude');
     return {
       cfg,
       kernel: this.ctx.privateProxies.channels.claude.getState(),
@@ -184,6 +567,9 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       installType: this.installType,
       running: this.running,
       processCount: this.processCount,
+      desktopRunning: this.desktopRunning,
+      desktopProcessCount: this.desktopProcessCount,
+      cliSessionCount: cliCount,
       authorizedSession: this.authorizedSession,
       sessionInitialIp: this.sessionInitialIp,
       externalBaselinePending: this.externalBaselinePending,
@@ -207,13 +593,20 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
 
   public applyDetectedState(
     install: { exePath: string | null; installType: ClaudeRuntimeState['installType'] },
-    proc: { running: boolean; count: number; pids: number[] }
+    proc: {
+      running: boolean;
+      count: number;
+      pids: number[];
+      unmanagedCliPids?: Array<{ pid: number; label: string }>;
+    }
   ): void {
     this.detectedExe = install.exePath;
     this.installType = install.installType;
-    this.running = proc.running;
-    this.processCount = proc.count;
-    this.runningPids = proc.pids;
+    this.desktopRunning = proc.running;
+    this.desktopProcessCount = proc.count;
+    this.desktopPids = proc.pids;
+    this.unmanagedCliPids = proc.unmanagedCliPids ? [...proc.unmanagedCliPids] : [];
+    this.recomputeCompositeSessionFlags();
   }
 
   public beginStartupExternalBaselineIfNeeded(cfg: AppConfig): void {
@@ -232,24 +625,40 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public async refreshLiveProcessState(): Promise<void> {
-    const liveProc = await countRunningClaudeProcesses(true);
-    this.running = liveProc.running;
-    this.processCount = liveProc.count;
-    this.runningPids = liveProc.pids;
+    const cfg = this.ctx.configStore.get();
+    const inspected = await inspectClaudeProcesses({
+      shimsDir: this.ctx.cliShims.getShimsDir(),
+      authorizedCliPids: this.ctx.cliSessions.getAuthorizedPids('claude'),
+      customDesktopExePath: cfg.claudeExePath,
+      scanNodeUnmanagedCli: true,
+      forceFresh: true,
+    });
+    this.desktopRunning = inspected.desktopRunning;
+    this.desktopProcessCount = inspected.desktopUiPids.length;
+    this.desktopPids = inspected.desktopUiPids;
+    this.desktopHelperPids = inspected.desktopHelperPids;
+    this.unmanagedCliPids = inspected.unmanagedCliPids;
+    this.fastCheckTicks = 0;
+    this.recomputeCompositeSessionFlags();
   }
 
   public async isActiveForUpdateInterlock(): Promise<boolean> {
-    if (this.running || this.authorizedSession) {
+    this.recomputeCompositeSessionFlags();
+    if (
+      this.running ||
+      this.authorizedSession ||
+      this.unmanagedCliPids.length > 0 ||
+      this.desktopHelperPids.length > 0
+    ) {
       return true;
     }
-    const live = await countRunningClaudeProcesses(true);
-    if (live.running) {
-      this.running = true;
-      this.processCount = live.count;
-      this.runningPids = live.pids;
-      return true;
-    }
-    return false;
+    await this.refreshLiveProcessState();
+    return (
+      this.running ||
+      this.authorizedSession ||
+      this.unmanagedCliPids.length > 0 ||
+      this.desktopHelperPids.length > 0
+    );
   }
 
   public isEffectiveForceIpv4(cfg: AppConfig = this.ctx.configStore.get()): boolean {
@@ -276,6 +685,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     this.clearHeartbeatTimer();
     if (this.ctx.isStopped() || !this.ctx.isStarted()) return;
     const cfg = this.ctx.configStore.get();
+    this.recomputeCompositeSessionFlags();
     if (
       !this.running ||
       !cfg.selectedClashNode ||
@@ -301,6 +711,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       this.claudeHeartbeatTimer = null;
       if (this.ctx.isStopped()) return;
       const latestCfg = this.ctx.configStore.get();
+      this.recomputeCompositeSessionFlags();
       if (
         !this.running ||
         !latestCfg.selectedClashNode ||
@@ -317,6 +728,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public prepareManualNodeReset(reason: string): void {
+    this.bumpRoutingEpoch(reason);
     this.prober.probeSeq++;
     this.abortActiveProbe(reason);
     this.prober.lastClaudeProbeCompletedAt = 0;
@@ -324,6 +736,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public resetProbeForModeSwitch(reason: string): void {
+    this.bumpRoutingEpoch(reason);
     this.prober.probeSeq++;
     this.abortActiveProbe(reason);
     this.prober.lastClaudeProbeCompletedAt = 0;
@@ -332,6 +745,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public resetVerificationStateWithoutKilling(reason: string): void {
+    this.bumpRoutingEpoch(reason);
     this.verificationRecovery.clear();
     this.abortActiveProbe(reason);
     this.unsetAuthLock();
@@ -358,11 +772,11 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
 
   public unsetAuthLock(): void {
     this.verificationRecovery.clear();
-    this.authorizedSession = false;
+    this.desktopAuthorized = false;
     this.sessionInitialIp = null;
     this.externalBaselinePending = false;
     this.externalBaselineMinSeq = 0;
-    this.seenRunningSinceAuth = false;
+    this.seenDesktopSinceAuth = false;
     this.launchGraceUntil = 0;
     markClaudeLaunchedByGuard(null);
     this.fastCheckTicks = 0;
@@ -395,6 +809,8 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public handleChannelLost(reason: string): void {
+    this.bumpRoutingEpoch(reason);
+    this.ctx.privateProxies.channels.claude.disconnectActiveConnections(reason);
     this.prober.probeSeq++;
     this.abortActiveProbe(reason);
     this.prober.lastClaudeProbeCompletedAt = 0;
@@ -404,6 +820,8 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public handlePortConflict(reason: string): void {
+    this.bumpRoutingEpoch(reason);
+    this.ctx.privateProxies.channels.claude.disconnectActiveConnections(reason);
     this.prober.probeSeq++;
     this.abortActiveProbe(reason);
     this.prober.pendingProbe = null;
@@ -476,9 +894,166 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     }
   }
 
+  /**
+   * 仅清理旧 Claude Desktop 实例与辅助进程（保留活跃终端 claude CLI 会话），用于点击“启动 Claude Desktop”
+   */
+  public async terminateDesktopOnlyBeforeRelaunch(): Promise<ProcessKillReport> {
+    const cfg = this.ctx.configStore.get();
+    return this.ctx.killQueue.executeCustomSafely(async () => {
+      const inspected = await inspectClaudeProcesses({
+        shimsDir: this.ctx.cliShims.getShimsDir(),
+        authorizedCliPids: this.ctx.cliSessions.getAuthorizedPids('claude'),
+        customDesktopExePath: cfg.claudeExePath,
+        forceFresh: true,
+      });
+      const uiReport = await terminateProcessesByPids(inspected.desktopUiTargets);
+      const helperReport = await terminateProtectedProcesses(CLAUDE_DESKTOP_HELPER_PATTERNS);
+      return mergeKillReports(uiReport, helperReport);
+    });
+  }
+
+  /**
+   * 立即封锁并掐断 Claude 通道活跃连接，终止全部 Claude 会话（桌面客户端 + 受管终端 CLI + 外部 CLI），
+   * 仅在确认所有关联进程均已退出且进程身份查询未失败时才解除网络封锁（Fail-Closed）
+   */
+  public async waitForInFlightTermination(signal?: AbortSignal): Promise<void> {
+    while (this.inFlightTerminations.size > 0 && !signal?.aborted && !this.ctx.isStopped()) {
+      const pending = Promise.allSettled([...this.inFlightTerminations]);
+      if (!signal) {
+        await pending;
+      } else {
+        await new Promise<void>((resolve) => {
+          const onAbort = () => resolve();
+          signal.addEventListener('abort', onAbort, { once: true });
+          void pending.finally(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+      }
+    }
+  }
+
+  public async terminateAllClaudeSessions(reason: string): Promise<ProcessKillReport> {
+    const task = this.executeTerminateAllClaudeSessions(reason);
+    this.inFlightTerminations.add(task);
+    try {
+      return await task;
+    } finally {
+      this.inFlightTerminations.delete(task);
+    }
+  }
+
+  private async executeTerminateAllClaudeSessions(reason: string): Promise<ProcessKillReport> {
+    this.bumpRoutingEpoch(reason);
+    this.activeTerminateCount++;
+    let canReleaseQuarantine = false;
+    try {
+      await this.ctx.privateProxies.channels.claude.quarantineConnections(reason);
+      const cfg = this.ctx.configStore.get();
+      let verifiedAllStopped = false;
+      const report = await this.ctx.killQueue.executeCustomSafely(async () => {
+        const cliRes = await this.ctx.cliSessions.terminateChannelSessions('claude', reason);
+        const cliReport: ProcessKillReport = {
+          killedSummary: cliRes.killedSummary,
+          killedCount: cliRes.killedCount,
+          failedSummary:
+            cliRes.failedPids.length > 0 ? [`claude CLI (${cliRes.failedPids.join(',')})`] : [],
+          failedPids: cliRes.failedPids,
+          accessDenied: false,
+          errorDetail: cliRes.errorDetail,
+        };
+
+        const inspected = await inspectClaudeProcesses({
+          shimsDir: this.ctx.cliShims.getShimsDir(),
+          authorizedCliPids: new Set(),
+          customDesktopExePath: cfg.claudeExePath,
+          scanNodeUnmanagedCli: true,
+          forceFresh: true,
+        });
+        const pidTargets = [...inspected.desktopUiTargets, ...inspected.unmanagedCliPids];
+        const pidReport = await terminateProcessesByPids(pidTargets);
+        const helperReport = await terminateProtectedProcesses(CLAUDE_DESKTOP_HELPER_PATTERNS);
+        const merged = mergeKillReports(cliReport, pidReport, helperReport);
+
+        const afterCheck = await inspectClaudeProcesses({
+          shimsDir: this.ctx.cliShims.getShimsDir(),
+          authorizedCliPids: new Set(),
+          customDesktopExePath: cfg.claudeExePath,
+          scanNodeUnmanagedCli: true,
+          forceFresh: true,
+        });
+        const lookupFailed = Boolean(inspected.lookupFailed || afterCheck.lookupFailed);
+        const residualPids = [
+          ...afterCheck.desktopUiPids,
+          ...afterCheck.desktopHelperPids,
+          ...afterCheck.unmanagedCliPids.map((item) => item.pid),
+        ];
+        if (residualPids.length > 0) {
+          const allFailed = new Set<number>([...merged.failedPids, ...residualPids]);
+          merged.failedPids = [...allFailed].sort((a, b) => a - b);
+          if (!merged.errorDetail) {
+            merged.errorDetail = `检测到 Claude 关联进程仍未完全退出 (PID=${merged.failedPids.join(',')})`;
+          }
+        }
+        if (lookupFailed && !merged.errorDetail) {
+          merged.errorDetail = '无法完成 Claude 进程身份核验，已保持代理通道封锁以防泄露';
+        }
+        verifiedAllStopped =
+          !lookupFailed &&
+          merged.failedPids.length === 0 &&
+          this.ctx.cliSessions.getActiveSessionCount('claude') === 0 &&
+          !afterCheck.desktopRunning &&
+          afterCheck.desktopHelperPids.length === 0 &&
+          afterCheck.unmanagedCliPids.length === 0;
+        return merged;
+      });
+
+      canReleaseQuarantine = verifiedAllStopped;
+      return report;
+    } finally {
+      this.activeTerminateCount = Math.max(0, this.activeTerminateCount - 1);
+      if (canReleaseQuarantine && this.activeTerminateCount === 0 && !this.ctx.isStopped()) {
+        await this.ctx.privateProxies.channels.claude.releaseQuarantine().catch((err) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          this.ctx.logs.add('danger', `解除 Claude 通道封锁时恢复监听失败：${detail}`);
+        });
+      }
+    }
+  }
+
+  public async assertAllClaudeSessionsStopped(report: ProcessKillReport): Promise<void> {
+    if (report.failedPids.length > 0) {
+      throw new Error(report.errorDetail || 'Claude 关联会话未能全部终止，操作已取消');
+    }
+    if (this.ctx.cliSessions.getActiveSessionCount('claude') > 0) {
+      throw new Error('仍有活跃的终端 claude CLI 会话未退出，操作已取消');
+    }
+    const cfg = this.ctx.configStore.get();
+    const remaining = await inspectClaudeProcesses({
+      shimsDir: this.ctx.cliShims.getShimsDir(),
+      authorizedCliPids: new Set(),
+      customDesktopExePath: cfg.claudeExePath,
+      scanNodeUnmanagedCli: true,
+      forceFresh: true,
+    });
+    if (remaining.lookupFailed) {
+      throw new Error('无法完成 Claude 进程身份核验，为防流量泄露已取消当前操作');
+    }
+    if (
+      remaining.desktopRunning ||
+      remaining.desktopHelperPids.length > 0 ||
+      remaining.unmanagedCliPids.length > 0
+    ) {
+      throw new Error('检测到 Claude 关联进程仍在运行，为防流量泄露已取消当前操作');
+    }
+  }
+
   public async stopBeforeRoutingChange(forceTerminate = false): Promise<ProcessKillReport> {
+    this.bumpRoutingEpoch('调整 Claude 专属代理配置');
     this.verificationRecovery.clear();
     this.abortActiveProbe('调整 Claude 专属代理配置');
+    this.recomputeCompositeSessionFlags();
     const shouldTerminateClaude =
       forceTerminate ||
       this.ctx.isStarted() ||
@@ -486,7 +1061,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       this.authorizedSession ||
       this.ctx.configStore.get().claudeExclusiveGuard;
     const report: ProcessKillReport = shouldTerminateClaude
-      ? await this.ctx.killQueue.executeSafely(CLAUDE_DESKTOP_PROCESS_PATTERNS)
+      ? await this.terminateAllClaudeSessions('Claude 代理节点或路由配置变更，已先行关闭现有会话')
       : {
           killedSummary: [],
           killedCount: 0,
@@ -495,7 +1070,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
           accessDenied: false,
         };
     if (shouldTerminateClaude) {
-      await assertProcessesStopped(CLAUDE_DESKTOP_PROCESS_PATTERNS, report);
+      await this.assertAllClaudeSessionsStopped(report);
     }
     this.unsetAuthLock();
     this.prober.lastVerificationSuccessAt = null;
@@ -504,7 +1079,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     if (report.killedCount > 0) {
       this.ctx.logs.add(
         'info',
-        `调整 Claude 专属代理前已终止关联进程：${report.killedSummary.join(', ')}`
+        `调整 Claude 专属代理前已终止关联会话：${report.killedSummary.join(', ')}`
       );
     }
     return report;
@@ -601,50 +1176,65 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     return this.ctx.getSnapshot();
   }
 
-  public probeNodeNow(
+  public async probeNodeNow(
     reason = '检测 Claude 专属节点',
-    skipSafetyEnforcement = false
+    skipSafetyEnforcement = false,
+    callerSignal?: AbortSignal
   ): Promise<AppStateSnapshot> {
-    return this.prober.probeNodeNow(reason, skipSafetyEnforcement);
+    await this.waitForInFlightTermination(callerSignal);
+    return this.prober.probeNodeNow(reason, skipSafetyEnforcement, callerSignal);
   }
 
   public async launchFromGuard(): Promise<ClaudeLaunchResult> {
-    return this.ctx.runApplicationChange(
-      () => executeAuthorizedClaudeLaunch(this),
-      'claude'
-    );
+    return this.ctx.runApplicationChange(async () => {
+      await this.waitForInFlightTermination();
+      return executeAuthorizedClaudeLaunch(this);
+    }, 'claude');
   }
 
   public async terminateManually(): Promise<ClaudeLaunchResult> {
     this.verificationRecovery.clear();
 
-    const report = await this.ctx.killQueue.executeSafely(CLAUDE_DESKTOP_PROCESS_PATTERNS);
-    if (!this.running) {
+    const report = await this.terminateAllClaudeSessions('手动关闭全部 Claude 会话');
+    const allStopped =
+      report.failedPids.length === 0 &&
+      !this.running &&
+      this.unmanagedCliPids.length === 0 &&
+      this.desktopHelperPids.length === 0;
+
+    if (allStopped) {
       this.unsetAuthLock();
     }
 
-    const msg =
-      report.killedCount > 0
-        ? `已安全终止 Claude 进程树：${report.killedSummary.join(', ')}`
-        : '当前无运行中的 Claude 进程，已重置启动授权锁';
-    this.ctx.logs.add('info', msg);
+    const msg = !allStopped
+      ? report.errorDetail || '部分 Claude 关联会话未能成功终止，已封锁专属代理端口防止泄露'
+      : report.killedCount > 0
+        ? `已安全终止全部 Claude 会话：${report.killedSummary.join(', ')}`
+        : '当前无运行中的 Claude 会话，已重置启动授权锁';
+    this.ctx.logs.add(allStopped ? 'info' : 'danger', msg);
     this.ctx.emitState();
 
     return {
-      ok: !this.running,
-      message: report.errorDetail || msg,
+      ok: allStopped,
+      message: msg,
       state: this.ctx.getSnapshot(),
     };
   }
 
   public startExclusiveWatcher(): void {
+    const loopSeq = ++this.watchLoopSeq;
+    if (this.watchTimer) {
+      clearTimeout(this.watchTimer);
+      this.watchTimer = null;
+    }
     const scheduleNext = (delayMs: number) => {
-      if (this.ctx.isStopped()) return;
+      if (this.ctx.isStopped() || loopSeq !== this.watchLoopSeq) return;
       if (this.watchTimer) {
         clearTimeout(this.watchTimer);
       }
       this.watchTimer = setTimeout(() => {
         this.watchTimer = null;
+        if (this.ctx.isStopped() || loopSeq !== this.watchLoopSeq) return;
         void runClaudeExclusiveWatchTick(this).then((nextDelay) => {
           scheduleNext(nextDelay);
         });
@@ -655,6 +1245,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public ensureExternalBaselineProbe(cfg: AppConfig = this.ctx.configStore.get()): void {
+    this.recomputeCompositeSessionFlags();
     if (
       this.running &&
       !this.authorizedSession &&
@@ -671,6 +1262,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public async enforceRunningSafety(triggerContext: string): Promise<boolean> {
+    this.recomputeCompositeSessionFlags();
     if (!this.ctx.isStarted() || !this.running || this.ctx.isStopped()) {
       this.verificationRecovery.clear();
       return false;
@@ -747,21 +1339,27 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     const operation = async () => {
       this.verificationRecovery.clear();
 
-      const report = await this.ctx.killQueue.executeSafely(CLAUDE_DESKTOP_PROCESS_PATTERNS);
-      if (!this.running) {
+      // 毫秒级先封锁并切断所有活跃网络隧道，随后连根清理桌面端与终端 CLI 会话
+      const report = await this.terminateAllClaudeSessions(check.reason);
+      if (!this.running && report.failedPids.length === 0) {
         this.unsetAuthLock();
       }
+      const suppressDuplicateFailAlert =
+        report.killedCount === 0 &&
+        report.failedPids.length > 0 &&
+        this.shouldSuppressFailedKillAlert(check.alertType, report.failedPids);
+
       if (report.killedCount > 0) {
         this.ctx.logs.add(
           'danger',
           `Claude 保护终止 (${check.reason})：${report.killedSummary.join(', ')}`
         );
-      } else if (report.errorDetail) {
-        this.ctx.logs.add('warn', report.errorDetail);
+      } else if (report.errorDetail && !suppressDuplicateFailAlert) {
+        this.ctx.logs.add('warn', `${report.errorDetail}（已持续封锁 Claude 本地代理端口）`);
       }
       this.ctx.emitState();
 
-      if (report.killedCount > 0 || report.errorDetail) {
+      if ((report.killedCount > 0 || report.errorDetail) && !suppressDuplicateFailAlert) {
         const winLocale = this.ctx.getWinLocale();
         const expectedRegion = resolveExpectedClaudeRegion(
           this.ctx.configStore.get(),
@@ -812,26 +1410,54 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     return buildClaudeRuntimeStateSnapshot(this.getPolicySnapshotInput());
   }
 
-  public stop(wasStarted: boolean): void {
-    this.abortActiveProbe('应用已停止');
-    this.verificationRecovery.clear();
-
-    const shouldKillClaudeOnExit =
+  /**
+   * 退出停机第一步（在清理 cliSessions 之前执行）：快照 Claude 退出期清场条件并先行切断代理连接
+   */
+  public prepareExitDisconnectSync(wasStarted: boolean): void {
+    this.bumpRoutingEpoch('代理地区卫士退出');
+    this.recomputeCompositeSessionFlags();
+    const shouldKill =
       wasStarted &&
       (this.running ||
         this.authorizedSession ||
+        this.unmanagedCliPids.length > 0 ||
         this.ctx.configStore.get().claudeExclusiveGuard);
+    this.exitKillPending = shouldKill;
+    if (shouldKill) {
+      // 同步关闭桥接并在双栈模式下终止 Claude 通道私有内核以彻底释放端口（不影响保留运行的 Antigravity 私有内核）
+      this.ctx.privateProxies.channels.claude.terminateOwnedKernelOnExitSync();
+    }
+  }
 
-    this.authorizedSession = false;
+  public stop(wasStarted: boolean): void {
+    this.watchLoopSeq++;
+    this.bumpRoutingEpoch('应用已停止');
+    this.abortActiveProbe('应用已停止');
+    this.verificationRecovery.clear();
+    this.recomputeCompositeSessionFlags();
+
+    const desktopPidsAtExit = [...this.desktopPids];
+    const unmanagedPidsAtExit = this.unmanagedCliPids.map((p) => p.pid);
+    const shouldKillClaudeOnExit =
+      this.exitKillPending ||
+      (wasStarted &&
+        (this.running ||
+          this.authorizedSession ||
+          unmanagedPidsAtExit.length > 0 ||
+          this.ctx.configStore.get().claudeExclusiveGuard));
+    this.exitKillPending = false;
+
+    this.desktopAuthorized = false;
     this.sessionInitialIp = null;
     this.externalBaselinePending = false;
     this.externalBaselineMinSeq = 0;
-    this.seenRunningSinceAuth = false;
+    this.seenDesktopSinceAuth = false;
     this.launchGraceUntil = 0;
     markClaudeLaunchedByGuard(null);
 
     if (shouldKillClaudeOnExit) {
-      terminateClaudeProcessesSync();
+      this.ctx.privateProxies.channels.claude.terminateOwnedKernelOnExitSync();
+      terminateClaudeDesktopProcessesSync(desktopPidsAtExit, unmanagedPidsAtExit);
     }
 
     this.clearHeartbeatTimer();

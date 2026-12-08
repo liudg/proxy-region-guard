@@ -1,7 +1,6 @@
-import { app, Menu, Tray } from 'electron';
+import { app, dialog, Menu, Tray } from 'electron';
 import { AppStateSnapshot } from '../../src/shared/types';
 import { isValidIsoCountryCode } from '../../src/shared/countries';
-import { isWindowsLocaleMatchingCountry } from '../../src/shared/timezones';
 import { GuardCoordinator } from '../guard';
 import {
   applyAutoLaunchSetting,
@@ -116,18 +115,6 @@ export class TrayController {
     this.tray.setImage(icon);
     this.deps.mainWindows.updateIcon(state.status);
 
-    const curText = state.lastProbe
-      ? `${state.lastProbe.countryName} (${state.lastProbe.countryCode}) · ${state.lastProbe.ip}`
-      : state.lastError || '检测中...';
-
-    const clashChannelText = state.clashInfo.connected
-      ? `Clash选中: ${
-          state.clashInfo.activeProfileName
-            ? `${state.clashInfo.activeProfileName} / `
-            : ''
-        }${state.clashInfo.activeNode || state.clashInfo.mode}`
-      : 'Clash: 未连接';
-
     const profilePrefix =
       state.config.selectedClashProfileName || state.privateChannels.claude.profileName;
     const effectiveClaudeIp =
@@ -141,47 +128,52 @@ export class TrayController {
       : state.claudeState.lockedSessionIp
       ? ` (🔒${state.claudeState.lockedSessionIp})`
       : '';
-    const nodeText = state.config.selectedClashNode
+    const claudeNodeText = state.config.selectedClashNode
       ? `Claude节点: ${profilePrefix ? `${profilePrefix} / ` : ''}${state.config.selectedClashNode}${claudeProbeSuffix}`
-      : '';
+      : 'Claude节点: 未选择';
 
     const agProfilePrefix =
       state.config.antigravityClashProfileName ||
       state.privateChannels.antigravity.profileName;
     const agNodeText = state.config.antigravityClashNode
-      ? `Antigravity节点: ${agProfilePrefix ? `${agProfilePrefix} / ` : ''}${state.config.antigravityClashNode}`
-      : '';
+      ? `专属代理: ${agProfilePrefix ? `${agProfilePrefix} / ` : ''}${state.config.antigravityClashNode}`
+      : '专属代理: 未选择';
 
+    const claudeSessionParts: string[] = [];
+    if (state.claudeState.desktopRunning) claudeSessionParts.push('桌面端');
+    if (state.claudeState.cliSessionCount > 0) {
+      claudeSessionParts.push(`CLI ×${state.claudeState.cliSessionCount}`);
+    }
     const claudeText = state.claudeState.running
-      ? 'Claude: 🟢 受控运行中'
-      : state.claudeState.canLaunch
-      ? 'Claude: 就绪可启动'
-      : 'Claude: 待校验';
+      ? `Claude: 🟢 受控运行中 (${claudeSessionParts.join(' + ') || `${state.claudeState.processCount} 项`})`
+      : state.claudeState.envReady
+      ? 'Claude: 🟢 三重校验通过'
+      : state.config.selectedClashNode
+      ? 'Claude: 🔒 待通过校验'
+      : 'Claude: 待选择节点';
 
-    const agText = state.antigravityState.running
-      ? state.antigravityState.proxiedSession
-        ? 'Antigravity: 🟢 代理运行中'
-        : 'Antigravity: 🟡 外部运行中'
-      : state.antigravityState.canLaunch
-      ? 'Antigravity: 就绪可启动'
-      : 'Antigravity: 待选择节点';
-
-    const isMonitorLocaleMatched = state.lastProbe
-      ? isWindowsLocaleMatchingCountry(
-          state.winLocale.timeZoneId,
-          state.winLocale.regionCode,
-          state.lastProbe.countryCode
-        )
-      : false;
+    const agActiveParts: string[] = [];
+    if (state.antigravityState.running) {
+      agActiveParts.push(
+        state.antigravityState.proxiedSession ? 'Antigravity' : 'Antigravity(外启)'
+      );
+    }
+    if (state.cliState.totalDedicatedActiveSessions > 0) {
+      agActiveParts.push(`CLI ×${state.cliState.totalDedicatedActiveSessions}`);
+    }
+    const agText =
+      agActiveParts.length > 0
+        ? `专属通道运行: ${agActiveParts.join(' + ')}`
+        : state.privateChannels.antigravity.phase === 'ready'
+        ? '专属通道: 🟢 已就绪'
+        : '专属通道: 待配置';
 
     const statusLabelMap: Record<AppStateSnapshot['status'], string> = {
-      ok: isMonitorLocaleMatched
-        ? '🟢 代理与时区一致 (正常)'
-        : '🟢 代理通道正常 (未锁定保护地区)',
-      mismatch: '🔴 代理或时区不一致！',
-      error: '🔴 代理连接异常！',
-      unset: '🔵 待选择节点或保护地区',
-      checking: '⏳ 正在检测...',
+      ok: '🟢 专属通道与守护正常',
+      mismatch: '🔴 Claude 地区或时区待对齐',
+      error: '🔴 专属代理通道连接异常',
+      unset: '🔵 待选择专属代理节点',
+      checking: '⏳ 正在校验专属通道...',
     };
 
     const updateTooltipText =
@@ -194,13 +186,11 @@ export class TrayController {
     const tooltip = [
       `代理地区卫士 · ${statusLabelMap[state.status]}`,
       updateTooltipText,
-      clashChannelText,
-      `当前出口: ${curText}`,
-      nodeText,
-      agNodeText,
-      `系统区域: ${state.winLocale.regionName} (${state.winLocale.regionCode})`,
-      agText,
+      claudeNodeText,
       claudeText,
+      agNodeText,
+      agText,
+      `系统区域: ${state.winLocale.regionName} (${state.winLocale.regionCode})`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -208,21 +198,11 @@ export class TrayController {
     this.latestTrayTooltip = tooltip;
     this.tray.setToolTip(tooltip);
 
-    const probeValid = Boolean(
-      state.lastProbe && isValidIsoCountryCode(state.lastProbe.countryCode)
-    );
     const claudeValid = Boolean(
       state.claudeState.proxyCountryCode &&
         isValidIsoCountryCode(state.claudeState.proxyCountryCode)
     );
-    const canSyncLocale = Boolean(
-      state.config.defaultCountryCode || probeValid || claudeValid
-    );
-    const syncTargetName =
-      state.config.defaultCountryName ||
-      (probeValid ? state.lastProbe?.countryName : '') ||
-      (claudeValid ? state.claudeState.proxyCountryName : '') ||
-      '';
+    const syncTargetName = claudeValid ? state.claudeState.proxyCountryName || '' : '';
 
     const claudeActiveForUpdate =
       state.claudeState.running || state.claudeState.authorizedSession;
@@ -233,20 +213,20 @@ export class TrayController {
 
     const menuSig = [
       state.status,
-      clashChannelText,
-      curText,
-      nodeText,
+      claudeNodeText,
       agNodeText,
       state.winLocale.regionName,
       claudeText,
       agText,
       state.claudeState.canLaunch ? '1' : '0',
       state.claudeState.running ? '1' : '0',
+      String(state.claudeState.cliSessionCount),
       claudeActiveForUpdate ? '1' : '0',
       state.antigravityState.canLaunch ? '1' : '0',
       state.antigravityState.running ? '1' : '0',
       state.antigravityState.proxiedSession ? '1' : '0',
-      canSyncLocale ? syncTargetName : '',
+      String(state.cliState.totalDedicatedActiveSessions),
+      syncTargetName,
       state.isSyncingLocale ? '1' : '0',
       state.config.autoLaunch ? '1' : '0',
       state.updateState.status,
@@ -268,19 +248,42 @@ export class TrayController {
         enabled: false,
       },
       {
-        label: clashChannelText,
+        label: claudeNodeText,
         enabled: false,
       },
-      ...(nodeText ? [{ label: nodeText, enabled: false }] : []),
-      ...(agNodeText ? [{ label: agNodeText, enabled: false }] : []),
       {
-        label: `当前: ${curText}`,
+        label: agNodeText,
         enabled: false,
       },
       {
         label: `系统区域: ${state.winLocale.regionName} (${state.winLocale.regionCode})`,
         enabled: false,
       },
+      { type: 'separator' },
+      {
+        label: state.claudeState.desktopRunning
+          ? '🟢 Claude Desktop 运行中 (点击重新唤起)'
+          : state.claudeState.canLaunch
+          ? '🤖 安全启动 Claude Desktop'
+          : `🔒 启动 Claude Desktop (${state.claudeState.launchBlockReason || '条件未满足'})`,
+        enabled: state.claudeState.canLaunch,
+        click: () => {
+          void coordinator.launchClaudeFromGuard();
+        },
+      },
+      ...(state.claudeState.running
+        ? [
+            {
+              label:
+                state.claudeState.cliSessionCount > 0
+                  ? `🛑 立即终止全部 Claude 会话 (含 CLI ×${state.claudeState.cliSessionCount})`
+                  : '🛑 立即终止 Claude 进程',
+              click: () => {
+                void coordinator.terminateClaudeManually();
+              },
+            },
+          ]
+        : []),
       { type: 'separator' },
       {
         label: state.antigravityState.running
@@ -292,6 +295,23 @@ export class TrayController {
           : `🚀 启动 Antigravity (${state.antigravityState.launchHint || '待配置节点'})`,
         enabled: state.antigravityState.canLaunch,
         click: () => {
+          if (state.antigravityState.running) {
+            void dialog
+              .showMessageBox({
+                type: 'question',
+                buttons: ['确认重启', '取消'],
+                defaultId: 0,
+                cancelId: 1,
+                title: '确认重启 Antigravity',
+                message: 'Antigravity 当前正在运行，重启将先关闭现有实例后重新注入专属代理启动，是否继续？',
+              })
+              .then((res) => {
+                if (res.response === 0) {
+                  void coordinator.launchAntigravityFromGuard();
+                }
+              });
+            return;
+          }
           void coordinator.launchAntigravityFromGuard();
         },
       },
@@ -307,46 +327,36 @@ export class TrayController {
         : []),
       { type: 'separator' },
       {
-        label: state.claudeState.running
-          ? '🟢 Claude 正在受控运行 (点击重新激活)'
-          : state.claudeState.canLaunch
-          ? '🤖 安全启动 Claude Desktop'
-          : `🔒 启动 Claude (${state.claudeState.launchBlockReason || '条件未满足'})`,
-        enabled: state.claudeState.canLaunch,
-        click: () => {
-          void coordinator.launchClaudeFromGuard();
-        },
-      },
-      ...(state.claudeState.running
-        ? [
-            {
-              label: '🛑 立即终止 Claude 进程',
-              click: () => {
-                void coordinator.terminateClaudeManually();
-              },
-            },
-          ]
-        : []),
-      { type: 'separator' },
-      {
-        label: '立即重新检测',
-        click: () => {
-          void coordinator.checkNow('托盘菜单手动检测');
-        },
-      },
-      {
         label: syncTargetName
-          ? `一键同步系统时区与区域 (${syncTargetName})`
-          : '一键同步系统时区与区域',
-        enabled: canSyncLocale && !state.isSyncingLocale,
+          ? `一键同步系统时区至 Claude 节点 (${syncTargetName})`
+          : '一键同步系统时区至 Claude 节点',
+        enabled: claudeValid && !state.isSyncingLocale,
         click: () => {
-          void coordinator.syncSystemLocaleToDefault();
+          void coordinator.syncSystemLocaleToClaude();
         },
       },
       {
         label: '还原默认中国时区与区域',
         enabled: !state.isSyncingLocale,
         click: () => {
+          if (state.claudeState.running || state.claudeState.authorizedSession) {
+            void dialog
+              .showMessageBox({
+                type: 'warning',
+                buttons: ['关闭 Claude 并还原中国时区', '取消'],
+                defaultId: 0,
+                cancelId: 1,
+                title: '确认还原默认中国时区',
+                message:
+                  '当前存在运行中的 Claude 桌面或终端会话。还原中国时区前将先关闭全部 Claude 会话以防地区暴露，是否继续？',
+              })
+              .then((res) => {
+                if (res.response === 0) {
+                  void coordinator.restoreDefaultChinaLocale();
+                }
+              });
+            return;
+          }
           void coordinator.restoreDefaultChinaLocale();
         },
       },

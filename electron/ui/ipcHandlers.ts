@@ -1,6 +1,5 @@
 import { dialog, ipcMain } from 'electron';
 import { AppConfig } from '../../src/shared/types';
-import { isValidIsoCountryCode } from '../../src/shared/countries';
 import { GuardCoordinator } from '../guard';
 import { applyAutoLaunchSetting, ConfigStore } from '../system';
 import { UpdaterService } from '../updater';
@@ -32,31 +31,7 @@ export function registerGuardIpcHandlers(deps: IpcHandlersDeps): void {
     coordinator.restartPrivateKernel(privateChannel(channel))
   );
   ipcMain.handle('guard:get-state', () => coordinator.getSnapshot());
-
-  ipcMain.handle('guard:check-now', (_e, reason?: string) =>
-    coordinator.checkNow(reason || '手动点击刷新检测')
-  );
-
-  ipcMain.handle('guard:set-default-current', () => {
-    const snap = coordinator.getSnapshot();
-    if (snap.lastProbe && isValidIsoCountryCode(snap.lastProbe.countryCode)) {
-      configStore.update({
-        defaultCountryCode: snap.lastProbe.countryCode,
-        defaultCountryName: snap.lastProbe.countryName,
-      });
-      return coordinator.evaluateStatusOnly(
-        `已将 [${snap.lastProbe.countryName}] 设为默认保护地区`
-      );
-    }
-    return snap;
-  });
-
-  ipcMain.handle('guard:set-default-region', (_e, code: string | null) => {
-    configStore.update({ defaultCountryCode: code });
-    return coordinator.evaluateStatusOnly(
-      code ? `手动修改默认地区为 ${code}` : '已清除默认地区限制'
-    );
-  });
+  ipcMain.handle('guard:refresh-cli-state', () => coordinator.refreshCliState());
 
   ipcMain.handle(
     'guard:select-clash-node',
@@ -65,7 +40,7 @@ export function registerGuardIpcHandlers(deps: IpcHandlersDeps): void {
   );
 
   ipcMain.handle('guard:probe-claude-node', (_e, reason?: string) =>
-    coordinator.probeClaudeNodeNow(reason || 'Claude 专栏手动重测')
+    coordinator.probeClaudeNodeNow(reason || 'Claude 守护页手动重测')
   );
 
   ipcMain.handle('guard:launch-claude', () => coordinator.launchClaudeFromGuard());
@@ -89,7 +64,7 @@ export function registerGuardIpcHandlers(deps: IpcHandlersDeps): void {
     return coordinator.getSnapshot();
   });
 
-  // Antigravity 启动器专栏 IPC
+  // 专属代理通道（Antigravity & Agent CLI）IPC
   ipcMain.handle(
     'guard:select-antigravity-node',
     (_e, nodeName: string | null, profileUid?: string | null) =>
@@ -146,15 +121,11 @@ export function registerGuardIpcHandlers(deps: IpcHandlersDeps): void {
       partial: Partial<AppConfig>,
       options?: { confirmTerminateClaude?: boolean }
     ) => {
+      if (!partial || typeof partial !== 'object' || Array.isArray(partial)) {
+        throw new Error('配置更新参数格式无效');
+      }
       const prevCfg = configStore.get();
       let nextCfg = await coordinator.updateConfig(partial, options);
-
-      if (
-        !nextCfg.monitorAlertEnabled &&
-        alertWindows.getLatestPayload()?.source === 'monitor'
-      ) {
-        alertWindows.hideAlertWindow();
-      }
 
       if (prevCfg.autoLaunch !== nextCfg.autoLaunch) {
         const actualAutoLaunch = applyAutoLaunchSetting(nextCfg.autoLaunch);
@@ -171,69 +142,21 @@ export function registerGuardIpcHandlers(deps: IpcHandlersDeps): void {
         await coordinator.refreshAntigravityInstallDetection();
       }
 
-      if (prevCfg.heartbeatIntervalSec !== nextCfg.heartbeatIntervalSec) {
-        coordinator.restartHeartbeatTimer();
-      }
-
       if (prevCfg.autoCheckUpdates !== nextCfg.autoCheckUpdates) {
         updaterService.handleAutoCheckConfigChanged(nextCfg.autoCheckUpdates);
       }
 
-      const agChanged =
-        prevCfg.antigravityClashNode !== nextCfg.antigravityClashNode ||
-        prevCfg.antigravityClashProfileUid !== nextCfg.antigravityClashProfileUid ||
-        prevCfg.antigravityDedicatedPort !== nextCfg.antigravityDedicatedPort;
-
-      const claudeChanged =
-        prevCfg.selectedClashNode !== nextCfg.selectedClashNode ||
-        prevCfg.selectedClashProfileUid !== nextCfg.selectedClashProfileUid ||
-        prevCfg.dedicatedProxyPort !== nextCfg.dedicatedProxyPort ||
-        prevCfg.claudeForceIpv4 !== nextCfg.claudeForceIpv4;
-
-      if (agChanged || claudeChanged) {
-        return coordinator.getSnapshot();
-      }
-
-      const proxyCfgChanged =
-        prevCfg.proxyMode !== nextCfg.proxyMode ||
-        prevCfg.manualProxy.protocol !== nextCfg.manualProxy.protocol ||
-        prevCfg.manualProxy.host !== nextCfg.manualProxy.host ||
-        prevCfg.manualProxy.port !== nextCfg.manualProxy.port ||
-        prevCfg.customProbeUrl !== nextCfg.customProbeUrl;
-
-      if (proxyCfgChanged) {
-        return coordinator.checkNow('代理连接配置已更改');
-      }
-
-      return coordinator.evaluateStatusOnly();
+      return coordinator.getSnapshot();
     }
   );
 
   ipcMain.handle('guard:clear-logs', () => coordinator.clearLogs());
 
-  ipcMain.handle('guard:sync-locale', (_e, targetSource?: 'monitor' | 'claude') =>
-    coordinator.syncSystemLocaleToDefault(targetSource)
-  );
+  ipcMain.handle('guard:sync-locale', () => coordinator.syncSystemLocaleToClaude());
 
   ipcMain.handle('guard:restore-locale', () => coordinator.restoreDefaultChinaLocale());
 
   ipcMain.handle('guard:get-alert-data', () => alertWindows.getLatestPayload());
-
-  ipcMain.handle('guard:accept-current-from-alert', () => {
-    if (alertWindows.getLatestPayload()?.source !== 'claude') {
-      const snap = coordinator.getSnapshot();
-      if (snap.lastProbe && isValidIsoCountryCode(snap.lastProbe.countryCode)) {
-        configStore.update({
-          defaultCountryCode: snap.lastProbe.countryCode,
-          defaultCountryName: snap.lastProbe.countryName,
-        });
-        coordinator.evaluateStatusOnly(
-          `已在警告窗确认将 [${snap.lastProbe.countryName}] 设为新默认地区`
-        );
-      }
-    }
-    alertWindows.hideAlertWindow();
-  });
 
   ipcMain.on('window:minimize-main', () => {
     mainWindows.minimize();

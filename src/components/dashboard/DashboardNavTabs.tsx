@@ -1,13 +1,14 @@
 import React from 'react';
-import { Activity, History, Rocket, Settings } from 'lucide-react';
+import { History, Rocket, Settings, ShieldCheck } from 'lucide-react';
 import { UpdateStatus } from '../../shared/types';
 import { ActiveTab } from './dashboardTypes';
 
 export interface DashboardNavTabsProps {
   activeTab: ActiveTab;
-  launcherTabDotClass: string;
-  killProcessesEnabled: boolean;
-  protectedPatternCount: number;
+  claudeDotClass: string;
+  claudeActiveCount: number;
+  dedicatedDotClass: string;
+  dedicatedActiveCount: number;
   hasNewUpdate: boolean;
   updateStatus: UpdateStatus;
   logsCount: number;
@@ -16,9 +17,10 @@ export interface DashboardNavTabsProps {
 
 export const DashboardNavTabs: React.FC<DashboardNavTabsProps> = ({
   activeTab,
-  launcherTabDotClass,
-  killProcessesEnabled,
-  protectedPatternCount,
+  claudeDotClass,
+  claudeActiveCount,
+  dedicatedDotClass,
+  dedicatedActiveCount,
   hasNewUpdate,
   updateStatus,
   logsCount,
@@ -27,21 +29,23 @@ export const DashboardNavTabs: React.FC<DashboardNavTabsProps> = ({
   return (
     <nav className="nav-tabs">
       <button
-        className={`nav-tab ${activeTab === 'launcher' ? 'active' : ''}`}
-        onClick={() => onSelectTab('launcher')}
+        className={`nav-tab ${activeTab === 'claude' ? 'active' : ''}`}
+        onClick={() => onSelectTab('claude')}
       >
-        <Rocket size={14} />
-        <span>启动器</span>
-        <span className={`tab-status-dot ${launcherTabDotClass}`} />
+        <ShieldCheck size={14} />
+        <span>Claude 守护</span>
+        <span className={`tab-status-dot ${claudeDotClass}`} />
+        {claudeActiveCount > 0 && <span className="tab-count">{claudeActiveCount}</span>}
       </button>
       <button
-        className={`nav-tab ${activeTab === 'monitor' ? 'active' : ''}`}
-        onClick={() => onSelectTab('monitor')}
+        className={`nav-tab ${activeTab === 'dedicated' ? 'active' : ''}`}
+        onClick={() => onSelectTab('dedicated')}
       >
-        <Activity size={14} />
-        <span>实时监控</span>
-        {killProcessesEnabled && protectedPatternCount > 0 && (
-          <span className="tab-count">{protectedPatternCount}</span>
+        <Rocket size={14} />
+        <span>专属代理</span>
+        <span className={`tab-status-dot ${dedicatedDotClass}`} />
+        {dedicatedActiveCount > 0 && (
+          <span className="tab-count">{dedicatedActiveCount}</span>
         )}
       </button>
       <button

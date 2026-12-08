@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { GuardEventLog, UpdateDeliveryMode } from '../../src/shared/types';
 import {
   compareSemver,
+  CURRENT_UPDATE_MANIFEST_SCHEMA_VERSION,
   UpdateReleaseManifest,
   validateUpdateManifestStructure,
 } from '../../src/shared/updateManifest';
@@ -70,6 +71,7 @@ export async function fetchVerifiedUpdateManifest(params: {
         typeof parsedJson === 'object' &&
         !Array.isArray(parsedJson) &&
         ('schemaVersion' in (parsedJson as Record<string, unknown>) ||
+          'mihomo' in (parsedJson as Record<string, unknown>) ||
           'asar' in (parsedJson as Record<string, unknown>) ||
           'fullZip' in (parsedJson as Record<string, unknown>) ||
           'signature' in (parsedJson as Record<string, unknown>));
@@ -82,7 +84,9 @@ export async function fetchVerifiedUpdateManifest(params: {
         const rawSchemaVer = looksLikeManifestObject
           ? (parsedJson as Record<string, unknown>).schemaVersion
           : undefined;
-        const isUnsupportedFutureSchema = typeof rawSchemaVer === 'number' && rawSchemaVer > 1;
+        const isUnsupportedFutureSchema =
+          typeof rawSchemaVer === 'number' &&
+          rawSchemaVer > CURRENT_UPDATE_MANIFEST_SCHEMA_VERSION;
         if (looksLikeManifestObject && !isUnsupportedFutureSchema) {
           sawSecurityRejection = true;
           securityRejectionText = `更新清单安全校验未通过，已拦截可疑数据（${structMsg}）`;

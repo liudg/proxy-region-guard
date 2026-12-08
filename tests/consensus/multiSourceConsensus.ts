@@ -342,7 +342,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       antigravityClashProfileName: null,
       claudeExclusiveGuard: false,
       claudeForceIpv4: false,
-      killProcessesEnabled: false,
     });
     const trackedGeo = new Proxy(geo, {
       get(target, prop, receiver) {
@@ -375,7 +374,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
         selectedClashProfileUid: null,
         selectedClashProfileName: null,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const snap = subCat.capture('reduced-prof', nodeName);
       await subService.channels.claude.select(snap, subPort);
@@ -386,7 +384,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
         selectedClashProfileName: '受限源测试订阅',
         dedicatedProxyPort: subPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
     };
 
@@ -434,7 +431,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
         antigravityClashProfileName: '受限源测试订阅',
         antigravityDedicatedPort: agLivePort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const agLiveEngine = new ProbeEngine(
         agLiveStore,
@@ -490,7 +486,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
         antigravityClashProfileName: '受限源测试订阅',
         antigravityDedicatedPort: agLivePort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const agConflictEngine = new ProbeEngine(
         agConflictStore,
@@ -909,7 +904,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
         subStore.update({
           claudeLockExitIp: true,
           claudeExclusiveGuard: false,
-          killProcessesEnabled: false,
         });
         subEngine.claude.sessionInitialIp = proxyExitIp;
         rig.state.proxyClaudeTraceMode = 'drift-loc-xx-then-old-ok';
@@ -1102,7 +1096,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       subStore.update({
         claudeLockExitIp: true,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       subEngine.claude.sessionInitialIp = '198.51.100.77';
       await reloadKernelConfig(
@@ -1212,7 +1205,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       subStore.update({
         claudeLockExitIp: true,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       subEngine.claude.sessionInitialIp = '198.51.100.77';
       const zeroIpDrift = subEngine.evaluateClaudeSafety(false);
@@ -1321,7 +1313,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       subStore.update({
         claudeLockExitIp: true,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       subEngine.claude.sessionInitialIp = '198.51.100.88';
       await reloadKernelConfig(
@@ -1441,7 +1432,6 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       dedicatedProxyPort: subPort,
       claudeExclusiveGuard: false,
       claudeForceIpv4: false,
-      killProcessesEnabled: false,
     });
     const localeEngine = new ProbeEngine(
       localeStore,

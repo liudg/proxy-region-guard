@@ -172,7 +172,7 @@ export async function validateWindowsLocaleHandling(
       regionName: '日本',
     };
     engine.winLocale = { ...jpLocale };
-    await engine.monitor.pollWindowsLocaleOnce({
+    await engine.pollWindowsLocaleOnce({
       confirmDelayMs: 50,
       readOptions: {
         timeZoneKeyPath: tzJpKey,
@@ -276,7 +276,7 @@ export async function validateWindowsLocaleHandling(
     assert.match(launchStateWhileUnreadable.launchBlockReason || '', /无法读取系统时区或区域/);
 
     // (g) 注册表恢复可读后应自动清除 readError
-    await engine.monitor.pollWindowsLocaleOnce({
+    await engine.pollWindowsLocaleOnce({
       confirmDelayMs: 50,
       readOptions: {
         timeZoneKeyPath: tzJpKey,
@@ -298,7 +298,7 @@ export async function validateWindowsLocaleHandling(
     })();
     await Promise.all([
       restoreTask,
-      engine.monitor.pollWindowsLocaleOnce({
+      engine.pollWindowsLocaleOnce({
         confirmDelayMs: 360,
         readOptions: {
           timeZoneKeyPath: tzJpKey,
@@ -315,7 +315,7 @@ export async function validateWindowsLocaleHandling(
     assert.equal(engine.winLocale.readError, undefined);
 
     // (i) 持续稳定变更为 CN 时，经二次确认后必须准确更新并触发 locale-mismatch 判定
-    await engine.monitor.pollWindowsLocaleOnce({
+    await engine.pollWindowsLocaleOnce({
       confirmDelayMs: 80,
       readOptions: {
         timeZoneKeyPath: tzCnKey,

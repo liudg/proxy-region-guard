@@ -4,7 +4,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PrivateChannelId, PrivateChannelState } from '../../src/shared/types';
 import { BridgeUpstreamTarget, Ipv4ProxyBridge } from '../bridge';
 import { isLocalPortListening, mihomoRequest, readYaml } from '../clash';
-import { getEffectiveMihomoPort, validateSavedChannel } from './kernelConfigBuilder';
+import {
+  buildMihomoKernelConfig,
+  getEffectiveMihomoPort,
+  NON_CLAUDE_CHANNEL_REJECT_RULES,
+  validateSavedChannel,
+} from './kernelConfigBuilder';
 import { getLocalPortOwnerPids, verifyKernelProcessIdentity } from './kernelProcessOwnership';
 import {
   atomicWriteJsonSync,
@@ -22,6 +27,7 @@ export interface BridgeUpstreamInspectionParams {
   lease: KernelLease | null;
   phase: PrivateChannelState['phase'];
   verifyingForwarding: boolean;
+  quarantinedReason?: string | null;
   stateError: string | null;
   verificationError: string | null;
   listenerOwnershipVerified: boolean;
@@ -42,6 +48,12 @@ export async function inspectBridgeUpstreamTarget(
   const mihomoPort = getEffectiveMihomoPort(saved);
   if (params.stopped || !saved || !mihomoPort) {
     return { status: 'unavailable', reason: '私有内核已停止或未配置' };
+  }
+  if (params.quarantinedReason && !params.verifyingForwarding) {
+    return {
+      status: 'blocked',
+      reason: params.quarantinedReason,
+    };
   }
   if (params.phase === 'error' && !params.verifyingForwarding) {
     return {
@@ -302,16 +314,7 @@ export async function verifyKernelListenerEndpoint(
   const mihomoPort = getEffectiveMihomoPort(saved);
   assertLeaseCurrent();
 
-  if (!(await isLocalPortListening(mihomoPort!, 800, signal))) {
-    signal?.throwIfAborted();
-    assertLeaseCurrent();
-    setOwnershipVerified(false);
-    throw new Error('私有内核专属监听未就绪');
-  }
-  signal?.throwIfAborted();
-  assertLeaseCurrent();
-
-  if (verifyOwner) {
+  const verifyOwnerPids = async (): Promise<void> => {
     let pids: number[];
     try {
       pids = await getLocalPortOwnerPids(mihomoPort!, signal);
@@ -339,19 +342,61 @@ export async function verifyKernelListenerEndpoint(
         `专属端口 ${saved!.port} 监听归属与当前私有内核进程不匹配`
       );
     }
-  }
+  };
 
-  const config = await mihomoRequest<Record<string, unknown>>(
-    lease!.endpoint,
-    '/configs',
-    'GET',
-    undefined,
-    signal
-  );
-  assertLeaseCurrent();
-  if (config['mixed-port'] !== mihomoPort || config.mode !== 'rule') {
-    setOwnershipVerified(false);
-    throw new Error('私有内核运行配置与保存的副本不一致');
+  if (saved?.ipv4Only && !params.booting) {
+    // 强制 IPv4 桥接运行期核验：先经系统 TCP 表或命名管道核验内部端口归属，绝不向可能被抢占的内部端口先行发起 TCP 连接
+    if (verifyOwner) {
+      await verifyOwnerPids();
+    }
+
+    const config = await mihomoRequest<Record<string, unknown>>(
+      lease!.endpoint,
+      '/configs',
+      'GET',
+      undefined,
+      signal
+    );
+    assertLeaseCurrent();
+    if (config['mixed-port'] !== mihomoPort || config.mode !== 'rule') {
+      setOwnershipVerified(false);
+      throw new Error('私有内核运行配置与保存的副本不一致');
+    }
+
+    if (!(await isLocalPortListening(mihomoPort!, 800, signal))) {
+      signal?.throwIfAborted();
+      assertLeaseCurrent();
+      setOwnershipVerified(false);
+      throw new Error('私有内核专属监听未就绪');
+    }
+    signal?.throwIfAborted();
+    assertLeaseCurrent();
+  } else {
+    if (!(await isLocalPortListening(mihomoPort!, 800, signal))) {
+      signal?.throwIfAborted();
+      assertLeaseCurrent();
+      setOwnershipVerified(false);
+      throw new Error('私有内核专属监听未就绪');
+    }
+    signal?.throwIfAborted();
+    assertLeaseCurrent();
+
+    if (verifyOwner) {
+      await verifyOwnerPids();
+    }
+
+    const config = await mihomoRequest<Record<string, unknown>>(
+      lease!.endpoint,
+      '/configs',
+      'GET',
+      undefined,
+      signal
+    );
+    assertLeaseCurrent();
+    if (config['mixed-port'] !== mihomoPort || config.mode !== 'rule') {
+      setOwnershipVerified(false);
+      throw new Error('私有内核运行配置与保存的副本不一致');
+    }
   }
 
   const proxies = await mihomoRequest<{ proxies: Record<string, unknown> }>(
@@ -383,29 +428,108 @@ export async function verifyKernelListenerEndpoint(
 export async function inspectListeningPortConflict(
   mihomoPort: number,
   expectedPid: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  avoidProbeBeforeOwnerLookup = false
 ): Promise<{
   notListening: boolean;
   lookupError: unknown | null;
   conflictDetected: boolean;
 }> {
-  if (!(await isLocalPortListening(mihomoPort, 800, signal))) {
-    return { notListening: true, lookupError: null, conflictDetected: false };
+  if (!avoidProbeBeforeOwnerLookup) {
+    if (!(await isLocalPortListening(mihomoPort, 800, signal))) {
+      return { notListening: true, lookupError: null, conflictDetected: false };
+    }
   }
   let pids: number[] = [];
   try {
     pids = await getLocalPortOwnerPids(mihomoPort, signal);
   } catch (ownerError) {
+    if (
+      avoidProbeBeforeOwnerLookup &&
+      !(await isLocalPortListening(mihomoPort, 800, signal))
+    ) {
+      return { notListening: true, lookupError: null, conflictDetected: false };
+    }
     return { notListening: false, lookupError: ownerError, conflictDetected: false };
   }
   const foreignPidDetected = pids.some((pid) => pid !== expectedPid);
-  const stillListeningWithUnknownOwner =
-    !foreignPidDetected &&
-    pids.length === 0 &&
-    (await isLocalPortListening(mihomoPort, 800, signal));
-  return {
-    notListening: false,
-    lookupError: null,
-    conflictDetected: foreignPidDetected || stillListeningWithUnknownOwner,
-  };
+  if (foreignPidDetected) {
+    return { notListening: false, lookupError: null, conflictDetected: true };
+  }
+  if (pids.length === 0) {
+    const stillListeningWithUnknownOwner = await isLocalPortListening(mihomoPort, 800, signal);
+    return {
+      notListening: avoidProbeBeforeOwnerLookup ? !stillListeningWithUnknownOwner : false,
+      lookupError: null,
+      conflictDetected: stillListeningWithUnknownOwner,
+    };
+  }
+  return { notListening: false, lookupError: null, conflictDetected: false };
+}
+
+const REQUIRED_NON_CLAUDE_REJECT_PAYLOADS = NON_CLAUDE_CHANNEL_REJECT_RULES.map((rule) =>
+  rule.split(',')[1].trim().toLowerCase()
+);
+
+function hasAllNonClaudeRejectRules(
+  rulesResponse: { rules?: Array<{ payload?: unknown; proxy?: unknown }> } | undefined
+): boolean {
+  const list = Array.isArray(rulesResponse?.rules) ? rulesResponse!.rules! : [];
+  const activeRejectPayloads = new Set<string>();
+  for (const item of list) {
+    if (String(item?.proxy || '').toUpperCase() === 'REJECT' && typeof item?.payload === 'string') {
+      activeRejectPayloads.add(item.payload.trim().toLowerCase());
+    }
+  }
+  return REQUIRED_NON_CLAUDE_REJECT_PAYLOADS.every((p) => activeRejectPayloads.has(p));
+}
+
+export async function ensureNonClaudeKernelIsolationRules(
+  channel: PrivateChannelId,
+  directory: string,
+  saved: SavedChannel,
+  lease: KernelLease
+): Promise<void> {
+  if (channel === 'claude') return;
+
+  const configPath = path.join(directory, saved.revision, 'config.yaml');
+  let diskHasSniffer = false;
+  try {
+    const rawCfg = readYaml(configPath);
+    const sniffer = rawCfg.sniffer as Record<string, unknown> | undefined;
+    diskHasSniffer = Boolean(sniffer && sniffer.enable === true);
+  } catch {
+    diskHasSniffer = false;
+  }
+
+  const initialRules = await mihomoRequest<{
+    rules?: Array<{ payload?: unknown; proxy?: unknown }>;
+  }>(lease.endpoint, '/rules', 'GET', undefined, undefined, 3000);
+
+  if (diskHasSniffer && hasAllNonClaudeRejectRules(initialRules)) {
+    return;
+  }
+
+  // 旧版本遗留存活的非 Claude 私有内核缺少跨通道 Claude 拦截规则或 TLS SNI 嗅探器：原地热重载最新隔离配置
+  const yaml = await import('js-yaml');
+  const upgradedConfig = buildMihomoKernelConfig(saved, lease.endpoint, channel);
+  const payload = yaml.dump(upgradedConfig, { noRefs: true, lineWidth: -1 });
+  fs.writeFileSync(configPath, payload, { mode: 0o600 });
+
+  await mihomoRequest(
+    lease.endpoint,
+    '/configs?force=true',
+    'PUT',
+    { payload },
+    undefined,
+    10000
+  );
+
+  const reloadedRules = await mihomoRequest<{
+    rules?: Array<{ payload?: unknown; proxy?: unknown }>;
+  }>(lease.endpoint, '/rules', 'GET', undefined, undefined, 3000);
+
+  if (!hasAllNonClaudeRejectRules(reloadedRules)) {
+    throw new Error('专属代理通道未能加载 Claude 跨通道防泄露拦截规则');
+  }
 }

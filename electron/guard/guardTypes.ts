@@ -1,12 +1,17 @@
 import {
-  AlertPayload,
   AppStateSnapshot,
   PrivateChannelId,
   WindowsLocaleState,
 } from '../../src/shared/types';
 import { ClashMonitor } from '../clash';
+import { CliSessionServer, CliShimManager } from '../cli';
 import { PrivateProxyService } from '../kernel';
-import { ConfigStore, GeoIpService, SystemProxyState } from '../system';
+import {
+  ConfigStore,
+  GeoIpService,
+  SystemProxyState,
+  WindowsLocaleReadOptions,
+} from '../system';
 import { GuardAlertInput } from './alertBuilder';
 import { EventLogStore } from './eventLogStore';
 import { ProcessKillQueue } from './processKillQueue';
@@ -20,11 +25,15 @@ export interface GuardRuntimeContext {
   readonly privateProxies: PrivateProxyService;
   readonly logs: EventLogStore;
   readonly killQueue: ProcessKillQueue;
+  readonly cliSessions: CliSessionServer;
+  readonly cliShims: CliShimManager;
 
   isStarted(): boolean;
   isStopped(): boolean;
+  isPreparingForUpdate(): boolean;
   getWinLocale(): WindowsLocaleState;
   setWinLocale(locale: WindowsLocaleState): void;
+  getLocaleReadOptions(): WindowsLocaleReadOptions | undefined;
   isSyncingLocale(): boolean;
   setSyncingLocale(syncing: boolean): void;
   hasActiveApplicationChanges(): boolean;
@@ -36,6 +45,5 @@ export interface GuardRuntimeContext {
   emitState(): void;
   emitGuardAlert(input: GuardAlertInput): void;
   emitSystemAlert(alertType: 'tun-enabled' | 'kernel-error', message: string): void;
-  emitRecoveredAlert(payload: AlertPayload): void;
   getSnapshot(): AppStateSnapshot;
 }

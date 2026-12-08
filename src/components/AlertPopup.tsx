@@ -11,7 +11,6 @@ import {
   X,
 } from 'lucide-react';
 import { AlertPayload } from '../shared/types';
-import { isValidIsoCountryCode } from '../shared/countries';
 import { CountryFlag } from './CountryFlag';
 
 let sharedAudioCtx: AudioContext | null = null;
@@ -196,11 +195,11 @@ export const AlertPopup: React.FC = () => {
           <div className="alert-disconnect-box">
             <div className="disconnect-expect-line">
               <span>安全规则：</span>
-              <strong>仅允许从卫士【Claude 专栏】启动</strong>
+              <strong>仅允许经代理地区卫士受管通道运行 Claude</strong>
             </div>
             <div className="disconnect-err-msg">
               <Ban size={15} />
-              <span>已拦截外部启动，请在卫士【Claude 专栏】完成校验后打开。</span>
+              <span>已拦截外部未受管启动，请在卫士【Claude 守护】校验通过或开启 CLI 接管后运行。</span>
             </div>
           </div>
         ) : isDisconnect ? (
@@ -372,21 +371,6 @@ export const AlertPopup: React.FC = () => {
 
       {/* 底部快捷处置按钮 */}
       <div className="alert-actions no-drag">
-        {!isRecovered &&
-          !isIpChange &&
-          !isDisconnect &&
-          !isLocaleMismatch &&
-          !isUnauthorizedLaunch &&
-          payload.source !== 'claude' &&
-          isValidIsoCountryCode(payload.actualCode) && (
-            <button
-              className="btn-alert-secondary"
-              onClick={() => void window.guardAPI.acceptCurrentAsDefaultFromAlert()}
-              title="如果你是主动切换了节点，可一键将当前新地区更新为默认"
-            >
-              设为新默认 ({payload.actualName})
-            </button>
-          )}
         <button
           className="btn-alert-ghost"
           onClick={() => window.guardAPI.openMainFromAlert()}

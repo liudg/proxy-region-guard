@@ -59,6 +59,8 @@ export class ClaudeNodeProbeRunner {
   public reboundDuringProbe = false;
 
   private probeAbortController: AbortController | null = null;
+  private activeCancelableWaiters = 0;
+  private activeNonCancelableWaiters = 0;
 
   constructor(private readonly cb: ClaudeProbeRunnerCallbacks) {}
 
@@ -135,10 +137,13 @@ export class ClaudeNodeProbeRunner {
 
   public async probeNodeNow(
     reason = '检测 Claude 专属节点',
-    skipSafetyEnforcement = false
+    skipSafetyEnforcement = false,
+    callerSignal?: AbortSignal
   ): Promise<AppStateSnapshot> {
     const { ctx, channels } = this.cb;
-    if (ctx.isStopped() || this.cb.getSwitchingCount() > 0) return ctx.getSnapshot();
+    if (callerSignal?.aborted || ctx.isStopped() || this.cb.getSwitchingCount() > 0) {
+      return ctx.getSnapshot();
+    }
     const cfg = ctx.configStore.get();
     if (!cfg.selectedClashNode) {
       this.probeSeq++;
@@ -153,6 +158,37 @@ export class ClaudeNodeProbeRunner {
       return ctx.getSnapshot();
     }
 
+    const attachWaiterLifecycle = (promise: Promise<AppStateSnapshot>): Promise<AppStateSnapshot> => {
+      if (!callerSignal) {
+        this.activeNonCancelableWaiters++;
+        return promise.finally(() => {
+          this.activeNonCancelableWaiters = Math.max(0, this.activeNonCancelableWaiters - 1);
+        });
+      }
+      this.activeCancelableWaiters++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.activeCancelableWaiters = Math.max(0, this.activeCancelableWaiters - 1);
+      };
+      const onCallerAbort = () => {
+        release();
+        if (
+          this.activeCancelableWaiters === 0 &&
+          this.activeNonCancelableWaiters === 0 &&
+          !this.pendingProbe
+        ) {
+          this.abortActiveProbe('CLI 启动探测已随终端取消');
+        }
+      };
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      return promise.finally(() => {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+        release();
+      });
+    };
+
     if (this.probePromise) {
       if (!skipSafetyEnforcement) {
         this.activeProbeSkipSafety = false;
@@ -166,7 +202,7 @@ export class ClaudeNodeProbeRunner {
       } else if (!skipSafetyEnforcement && this.pendingProbe) {
         this.pendingProbe.skipSafetyEnforcement = false;
       }
-      return this.probePromise;
+      return attachWaiterLifecycle(this.probePromise);
     }
 
     let activeReason = reason;
@@ -566,6 +602,6 @@ export class ClaudeNodeProbeRunner {
 
     p = runProbe();
     this.probePromise = p;
-    return p;
+    return attachWaiterLifecycle(p);
   }
 }

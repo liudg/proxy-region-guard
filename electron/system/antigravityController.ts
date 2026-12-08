@@ -4,10 +4,18 @@ import * as path from 'node:path';
 import { AntigravityRuntimeState } from '../../src/shared/types';
 import { fileOrReparseExists } from './claudeController';
 import {
+  canonicalizeWinFsPathLower,
   decodeWinConsoleBuffer,
+  getIsolatedTestProcessScopeRoot,
+  isProcessWithinTestScope,
   listRunningProcesses,
+  type PidKillTarget,
+  ProcessKillReport,
+  queryWin32ProcessDetailsBatch,
   spawnDetachedWithProxyCheck,
+  terminateProcessesByPids,
 } from './processGuard';
+import { resolveWindowsPowerShellExe } from './winShell';
 
 export const ANTIGRAVITY_PROCESS_PATTERNS = [
   'Antigravity.exe',
@@ -86,9 +94,13 @@ function checkAntigravityCommandLineProxy(dedicatedPort: number): Promise<boolea
     return Promise.resolve(false);
   }
 
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')
+  );
+
   return new Promise((resolve) => {
     execFile(
-      'powershell.exe',
+      resolveWindowsPowerShellExe(),
       [
         '-NoProfile',
         '-NonInteractive',
@@ -97,7 +109,7 @@ function checkAntigravityCommandLineProxy(dedicatedPort: number): Promise<boolea
         '-Command',
         "Get-CimInstance Win32_Process -Filter \"Name = 'Antigravity.exe'\" | Select-Object -ExpandProperty CommandLine",
       ],
-      { encoding: 'buffer', windowsHide: true, timeout: 3500 },
+      { encoding: 'buffer', windowsHide: true, timeout: 3500, env: cleanEnv },
       (err, stdout) => {
         if (err || !stdout) {
           resolve(false);
@@ -110,6 +122,127 @@ function checkAntigravityCommandLineProxy(dedicatedPort: number): Promise<boolea
       }
     );
   });
+}
+
+async function resolveVerifiedAntigravityPids(
+  expectedAntigravityExePath?: string | null
+): Promise<PidKillTarget[]> {
+  const procs = await listRunningProcesses(true);
+  const uiPids: number[] = [];
+  const lsCandidates: Array<{ pid: number; imageName: string }> = [];
+
+  for (const p of procs) {
+    const lower = p.imageName.toLowerCase();
+    if (ANTIGRAVITY_UI_PROCESS_NAMES.has(lower)) {
+      uiPids.push(p.pid);
+    } else if (ANTIGRAVITY_LS_PROCESS_NAMES.has(lower)) {
+      lsCandidates.push({ pid: p.pid, imageName: p.imageName });
+    }
+  }
+
+  if (uiPids.length === 0 && lsCandidates.length === 0) {
+    return [];
+  }
+
+  let resolvedTargetExe = (expectedAntigravityExePath || '').trim();
+  if (!resolvedTargetExe) {
+    const detected = await detectAntigravityInstallation();
+    resolvedTargetExe = detected.exePath || '';
+  }
+  const expectedExeNorm = resolvedTargetExe ? canonicalizeWinFsPathLower(resolvedTargetExe) : '';
+  const expectedDirPrefix = expectedExeNorm ? `${path.dirname(expectedExeNorm)}\\` : '';
+  const isWindowsAppsAlias = expectedExeNorm.includes('\\microsoft\\windowsapps\\');
+
+  const { records, queryFailed } = await queryWin32ProcessDetailsBatch([
+    ...uiPids,
+    ...lsCandidates.map((c) => c.pid),
+  ]);
+  if (queryFailed) {
+    throw new Error('无法核验 Antigravity 进程路径与命令行身份，为防误杀其他实例已取消操作');
+  }
+
+  const testScopeRoot = getIsolatedTestProcessScopeRoot();
+  const targets: PidKillTarget[] = [];
+  const verifiedUiPidSet = new Set<number>();
+
+  for (const uiPid of uiPids) {
+    const detail = records.get(uiPid);
+    if (!detail || !detail.executablePath) {
+      throw new Error(`无法读取 Antigravity 进程 (PID=${uiPid}) 的完整可执行路径，已取消操作`);
+    }
+    if (testScopeRoot && !isProcessWithinTestScope(detail, testScopeRoot)) {
+      continue;
+    }
+    const actualExeNorm = canonicalizeWinFsPathLower(detail.executablePath);
+    const matchesSelectedInstance = expectedExeNorm
+      ? actualExeNorm === expectedExeNorm ||
+        (expectedDirPrefix.length > 0 && actualExeNorm.startsWith(expectedDirPrefix)) ||
+        (isWindowsAppsAlias && actualExeNorm.includes('\\windowsapps\\'))
+      : actualExeNorm.includes('\\antigravity\\');
+    if (!matchesSelectedInstance) {
+      continue;
+    }
+    verifiedUiPidSet.add(uiPid);
+    targets.push({
+      pid: uiPid,
+      label: 'Antigravity.exe',
+      expectedImageNames: ['antigravity.exe'],
+      expectedExecutablePath: detail.executablePath,
+      ...(detail.creationTimeMs > 0 ? { maxCreationTimeMs: detail.creationTimeMs } : {}),
+    });
+  }
+
+  for (const cand of lsCandidates) {
+    const detail = records.get(cand.pid);
+    if (!detail) continue;
+    if (testScopeRoot && !isProcessWithinTestScope(detail, testScopeRoot)) {
+      continue;
+    }
+    const exeNorm = canonicalizeWinFsPathLower(detail.executablePath || '');
+    const cmdNorm = (detail.commandLine || '').replace(/\//g, '\\').toLowerCase();
+    const belongsToSelectedInstance =
+      (detail.parentPid > 4 && verifiedUiPidSet.has(detail.parentPid)) ||
+      (expectedDirPrefix.length > 0 &&
+        (exeNorm.startsWith(expectedDirPrefix) || cmdNorm.includes(expectedDirPrefix))) ||
+      (!expectedExeNorm &&
+        (exeNorm.includes('\\antigravity\\') ||
+          exeNorm.includes('\\.antigravity\\') ||
+          cmdNorm.includes('\\antigravity\\') ||
+          cmdNorm.includes('\\.antigravity\\')));
+    if (belongsToSelectedInstance) {
+      targets.push({
+        pid: cand.pid,
+        label: cand.imageName,
+        expectedImageNames: [cand.imageName.toLowerCase()],
+        ...(detail.executablePath ? { expectedExecutablePath: detail.executablePath } : {}),
+        ...(detail.creationTimeMs > 0 ? { maxCreationTimeMs: detail.creationTimeMs } : {}),
+      });
+    }
+  }
+
+  return targets;
+}
+
+export async function terminateAntigravityProcessesVerified(
+  expectedAntigravityExePath?: string | null
+): Promise<ProcessKillReport> {
+  const verifiedTargets = await resolveVerifiedAntigravityPids(expectedAntigravityExePath);
+  return terminateProcessesByPids(verifiedTargets, { forbidAntigravity: false });
+}
+
+export async function assertAntigravityProcessesStopped(
+  expectedAntigravityExePath: string | null | undefined,
+  report: ProcessKillReport
+): Promise<void> {
+  if (report.failedPids.length > 0) {
+    throw new Error(report.errorDetail || 'Antigravity 关联进程未能终止，操作已取消');
+  }
+  const remaining = await resolveVerifiedAntigravityPids(expectedAntigravityExePath);
+  if (remaining.length > 0) {
+    throw new Error(
+      `Antigravity 关联进程仍在运行，操作已取消：${remaining.map((p) => `${p.label} (${p.pid})`).join(', ')}`
+    );
+  }
 }
 
 export async function inspectRunningAntigravityProcesses(
@@ -199,7 +332,7 @@ export async function spawnAntigravityWithDedicatedProxy(
   dedicatedPort: number
 ): Promise<{ ok: boolean; error?: string }> {
   const httpProxy = `http://127.0.0.1:${dedicatedPort}`;
-  const socksProxy = `socks5://127.0.0.1:${dedicatedPort}`;
+  const socksProxy = `socks5h://127.0.0.1:${dedicatedPort}`;
   const noProxy = 'localhost,127.0.0.1,::1';
 
   const args = [
@@ -213,10 +346,14 @@ export async function spawnAntigravityWithDedicatedProxy(
     HTTP_PROXY: httpProxy,
     HTTPS_PROXY: httpProxy,
     ALL_PROXY: socksProxy,
+    WS_PROXY: httpProxy,
+    WSS_PROXY: httpProxy,
     GRPC_PROXY: httpProxy,
     http_proxy: httpProxy,
     https_proxy: httpProxy,
     all_proxy: socksProxy,
+    ws_proxy: httpProxy,
+    wss_proxy: httpProxy,
     grpc_proxy: httpProxy,
     NO_PROXY: noProxy,
     no_proxy: noProxy,

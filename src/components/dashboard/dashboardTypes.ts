@@ -1,8 +1,6 @@
-export type ActiveTab = 'launcher' | 'monitor' | 'settings' | 'logs';
-export type LauncherSubTab = 'antigravity' | 'claude';
-export type MonitorSubTab = 'status' | 'guard';
+export type ActiveTab = 'claude' | 'dedicated' | 'settings' | 'logs';
 
-export type FeedbackScope = 'ag' | 'claude' | 'locale' | 'global';
+export type FeedbackScope = 'ag' | 'claude' | 'global';
 
 export interface FeedbackMessage {
   ok: boolean;
@@ -13,24 +11,12 @@ export type PendingAgConfirm = 'restart' | 'kill' | null;
 
 export type PendingClaudeConfirm =
   | { type: 'kill' }
+  | { type: 'restore-locale' }
+  | { type: 'disable-claude-cli' }
   | { type: 'switch-node'; nodeName: string | null; profileUid: string | null }
   | { type: 'change-port'; port: number }
   | { type: 'toggle-ipv4'; enabled: boolean }
   | null;
-
-export type StatusIconKind =
-  | 'ok'
-  | 'locale-warn'
-  | 'mismatch'
-  | 'error'
-  | 'unset'
-  | 'checking';
-
-export interface StatusDisplayMeta {
-  badge: string;
-  cls: string;
-  iconKind: StatusIconKind;
-}
 
 export function extractErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err || '操作失败');

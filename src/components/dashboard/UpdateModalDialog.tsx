@@ -131,7 +131,7 @@ export const UpdateModalDialog: React.FC<UpdateModalDialogProps> = ({
             {updateState.status === 'checking' ? (
               <div className="update-modal-status-row">
                 <RefreshCw className="spin" size={18} />
-                <span>正在连接更新源并校验 Ed25519 数字签名...</span>
+                <span>正在连接更新服务器并校验官方数字签名...</span>
               </div>
             ) : updateState.status === 'error' ? (
               <div className="update-modal-status-row is-error">

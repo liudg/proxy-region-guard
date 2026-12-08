@@ -7,13 +7,14 @@ import {
   ProbeResult,
 } from '../../src/shared/types';
 import { isValidIsoCountryCode } from '../../src/shared/countries';
+import { CliLeaseAcquireDecision, CliLeaseAcquireInput } from '../cli';
 import {
-  ANTIGRAVITY_PROCESS_PATTERNS,
-  assertProcessesStopped,
+  assertAntigravityProcessesStopped,
   detectAntigravityInstallation,
   inspectRunningAntigravityProcesses,
   markAntigravityLaunchedByGuard,
   spawnAntigravityWithDedicatedProxy,
+  terminateAntigravityProcessesVerified,
 } from '../system';
 import {
   probeOnceViaChannel,
@@ -381,7 +382,6 @@ export class AntigravityGuardController {
               viaChannel: channelDesc,
               timeoutMs: 7500,
               defaultErrMsg: '探测超时',
-              customProbeUrl: curCfg.customProbeUrl,
               includeCustom: false,
               transportHosts:
                 this.ctx.privateProxies.channels.antigravity.getBoundTransportHosts(),
@@ -532,8 +532,10 @@ export class AntigravityGuardController {
     }
 
     markAntigravityLaunchedByGuard(null);
-    const killReport = await this.ctx.killQueue.executeSafely(ANTIGRAVITY_PROCESS_PATTERNS);
-    await assertProcessesStopped(ANTIGRAVITY_PROCESS_PATTERNS, killReport);
+    const killReport = await this.ctx.killQueue.executeCustomSafely(() =>
+      terminateAntigravityProcessesVerified(install.exePath)
+    );
+    await assertAntigravityProcessesStopped(install.exePath, killReport);
 
     markAntigravityLaunchedByGuard(cfg.antigravityDedicatedPort);
     const spawnRes = await spawnAntigravityWithDedicatedProxy(
@@ -595,11 +597,14 @@ export class AntigravityGuardController {
     };
   }
 
-  /** 手动关闭 Antigravity 及其 language_server.exe 进程树 */
+  /** 手动关闭 Antigravity 及其归属该实例的 language_server.exe 进程树（严禁按裸名通杀外部 IDE 语言服务） */
   public async terminateManually(): Promise<AntigravityLaunchResult> {
     markAntigravityLaunchedByGuard(null);
-    const report = await this.ctx.killQueue.executeSafely(ANTIGRAVITY_PROCESS_PATTERNS);
     const cfg = this.ctx.configStore.get();
+    const install = await detectAntigravityInstallation(cfg.antigravityExePath);
+    const report = await this.ctx.killQueue.executeCustomSafely(() =>
+      terminateAntigravityProcessesVerified(install.exePath)
+    );
     const afterProc = await inspectRunningAntigravityProcesses(
       cfg.antigravityDedicatedPort,
       true
@@ -653,6 +658,99 @@ export class AntigravityGuardController {
       isProbingNode: this.isProbing,
       nodeProbe: this.nodeProbe ? { ...this.nodeProbe } : null,
       nodeProbeError: this.nodeProbeError,
+    };
+  }
+
+  /**
+   * 专属代理通道的非 Claude Agent CLI（如 codex / gemini / agy / 自定义命令）会话租约签发：
+   * 纯代理绑定 + 回环直连保护，不限制系统时区，运行期断网不强杀会话
+   */
+  public async acquireDedicatedCliLease(
+    input: CliLeaseAcquireInput
+  ): Promise<CliLeaseAcquireDecision> {
+    if (input.signal?.aborted) {
+      return { ok: false, error: '终端已取消启动请求' };
+    }
+    if (this.ctx.isStopped() || !this.ctx.isStarted()) {
+      return { ok: false, error: '代理地区卫士正在停止或尚未初始化完成' };
+    }
+    const initialCfg = this.ctx.configStore.get();
+    if (!initialCfg.dedicatedCliCommands.includes(input.command)) {
+      return {
+        ok: false,
+        error: `命令 "${input.command}" 当前未开启专属代理接管，请先在卫士【专属代理】页启用`,
+      };
+    }
+    if (!initialCfg.antigravityClashNode) {
+      return {
+        ok: false,
+        error: `尚未为专属代理通道选择节点，请先在代理地区卫士【专属代理】页选择节点后再运行 ${input.command}`,
+      };
+    }
+    const bindRes = await this.channels.ensurePrivateChannelReadyForLaunch(
+      'antigravity',
+      input.signal
+    );
+    if (input.signal?.aborted) {
+      return { ok: false, error: '终端已取消启动请求' };
+    }
+    if (this.ctx.isStopped() || !this.ctx.isStarted()) {
+      return { ok: false, error: '代理地区卫士正在停止，已中止启动' };
+    }
+    const latestCfg = this.ctx.configStore.get();
+    if (!latestCfg.dedicatedCliCommands.includes(input.command)) {
+      return {
+        ok: false,
+        error: `校验期间已停用命令 "${input.command}" 的专属代理接管`,
+      };
+    }
+    if (
+      !latestCfg.antigravityClashNode ||
+      latestCfg.antigravityClashNode !== initialCfg.antigravityClashNode ||
+      latestCfg.antigravityClashProfileUid !== initialCfg.antigravityClashProfileUid ||
+      latestCfg.antigravityDedicatedPort !== initialCfg.antigravityDedicatedPort
+    ) {
+      return {
+        ok: false,
+        error: '校验期间专属代理节点或监听端口配置已发生变更，请重新执行命令',
+      };
+    }
+    if (!bindRes.ok) {
+      return {
+        ok: false,
+        error: `无法建立节点 [${latestCfg.antigravityClashNode}] 的专属代理端口 (127.0.0.1:${
+          latestCfg.antigravityDedicatedPort
+        })：${bindRes.error || '端口未监听'}`,
+      };
+    }
+    const kernelState = this.ctx.privateProxies.channels.antigravity.getState();
+    if (
+      kernelState.phase !== 'ready' ||
+      !kernelState.port ||
+      kernelState.port !== latestCfg.antigravityDedicatedPort
+    ) {
+      return {
+        ok: false,
+        error: '专属代理监听端口状态正在切换，请重新执行命令',
+      };
+    }
+    if (kernelState.verificationError) {
+      return {
+        ok: false,
+        error: `专属代理节点 [${latestCfg.antigravityClashNode}] 转发校验异常：${kernelState.verificationError}`,
+      };
+    }
+
+    this.ctx.logs.add(
+      'info',
+      `终端 ${input.command} CLI 已接入专属代理节点 [${latestCfg.antigravityClashNode}] (127.0.0.1:${kernelState.port})`
+    );
+    this.ctx.emitState();
+
+    return {
+      ok: true,
+      port: kernelState.port,
+      strict: false,
     };
   }
 

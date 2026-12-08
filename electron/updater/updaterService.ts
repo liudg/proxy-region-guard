@@ -943,18 +943,6 @@ export class UpdaterService {
     this.emitUpdateState();
 
     try {
-      const claudeActive = await this.host.isClaudeActiveForUpdateInterlock();
-      if (claudeActive && !allowTerminateClaude) {
-        this.applyingInProgress = false;
-        this.status = 'downloaded';
-        this.emitUpdateState();
-        return {
-          ok: false,
-          message: 'Claude 正在受控守护运行中，请先确认终止 Claude 会话后再执行重启更新',
-          state: this.host.getSnapshot(),
-        };
-      }
-
       const stillValid = await this.isStagedVerified(manifest, mode, includeMmdb);
       if (!stillValid) {
         this.applyingInProgress = false;
@@ -964,6 +952,18 @@ export class UpdaterService {
         return {
           ok: false,
           message: this.lastError,
+          state: this.host.getSnapshot(),
+        };
+      }
+
+      const claudeActive = await this.host.isClaudeActiveForUpdateInterlock();
+      if (claudeActive && !allowTerminateClaude) {
+        this.applyingInProgress = false;
+        this.status = 'downloaded';
+        this.emitUpdateState();
+        return {
+          ok: false,
+          message: 'Claude 正在受控守护运行中，请先确认终止 Claude 会话后再执行重启更新',
           state: this.host.getSnapshot(),
         };
       }

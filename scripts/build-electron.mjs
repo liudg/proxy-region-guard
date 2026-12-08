@@ -2,6 +2,7 @@ import * as esbuild from 'esbuild';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileGuardCliShim } from './compile-cli-shim.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -69,6 +70,7 @@ export function syncBundledMmdb() {
 
 export async function buildElectronMain() {
   await esbuild.build(getElectronEsbuildOptions());
+  compileGuardCliShim(path.join(rootDir, 'dist-electron'));
   syncBundledMmdb();
 }
 

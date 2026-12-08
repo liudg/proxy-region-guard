@@ -244,7 +244,6 @@ export async function verifyClaudeIpv4Enforcement(coreDir: string): Promise<void
       claudeExclusiveGuard: false,
       claudeForceIpv4: true,
       claudeLockExitIp: true,
-      killProcessesEnabled: false,
     });
     engine = new ProbeEngine(store, geo, new ClashMonitor(vergeDir), svc);
 
@@ -1045,68 +1044,71 @@ app.whenReady().then(async () => {
     }
 
     // 8b. 验证两类端口归属未确认场景在转发前实时 Fail-Closed 阻断
-    await mihomoRequest(lease.endpoint, '/configs', 'PATCH', { 'mixed-port': 0 });
-    const dropForHijackDeadline = Date.now() + 3000;
-    while (
-      (await isLocalPortListening(internalPort)) &&
-      Date.now() < dropForHijackDeadline
-    ) {
-      await delay(30);
-    }
-    let hijackHits = 0;
-    const hijackServer = net.createServer((sock) => {
-      hijackHits++;
-      sock.destroy();
-    });
-    hijackServer.listen(internalPort, '127.0.0.1');
-    await once(hijackServer, 'listening');
-    try {
-      assert.equal(
-        svc.channels.claude.getState().phase,
-        'ready',
-        '模拟健康检查尚未跑到的空窗期'
-      );
-      let literalBlockedErr: unknown = null;
-      try {
-        await requestTextViaProxy(
-          'http://160.79.104.10/hijack-live',
-          publicHttpUrl,
-          5000
-        );
-      } catch (err) {
-        literalBlockedErr = err;
+    // 持有 PrivateKernel.serial 队列，防止 3s 后台健康巡检在模拟空窗期断言前抢先进入归属巡检
+    await svc.channels.claude.serial(async () => {
+      await mihomoRequest(lease.endpoint, '/configs', 'PATCH', { 'mixed-port': 0 });
+      const dropForHijackDeadline = Date.now() + 3000;
+      while (
+        (await isLocalPortListening(internalPort)) &&
+        Date.now() < dropForHijackDeadline
+      ) {
+        await delay(30);
       }
-      assert.ok(
-        literalBlockedErr,
-        '空窗期内部端口被抢占时 IPv4 字面量请求必须被实时阻断'
-      );
-      assert.match(String(literalBlockedErr), /503/);
-      assert.equal(
-        isLocalProxyRefusedCause(literalBlockedErr, publicHttpUrl),
-        false,
-        '端口冲突阻断的 503 不应伪装为上游 ECONNREFUSED'
-      );
-      assert.equal(
-        svc.channels.claude.getState().phase,
-        'error',
-        '转发前实时核验发现内部端口被抢占后必须立即将通道切入 error 冲突态'
-      );
-      await assert.rejects(
-        requestTextViaProxy(
-          'https://160.79.104.10/hijack-live',
-          publicHttpUrl,
-          4000
-        ),
-        /503/
-      );
-      assert.equal(
-        hijackHits,
-        0,
-        '端口归属冲突空窗期内任何请求（含 IPv4 字面量）绝不得向抢占进程发出任何连接'
-      );
-    } finally {
-      await new Promise<void>((resolve) => hijackServer.close(() => resolve()));
-    }
+      let hijackHits = 0;
+      const hijackServer = net.createServer((sock) => {
+        hijackHits++;
+        sock.destroy();
+      });
+      hijackServer.listen(internalPort, '127.0.0.1');
+      await once(hijackServer, 'listening');
+      try {
+        assert.equal(
+          svc.channels.claude.getState().phase,
+          'ready',
+          '模拟健康检查尚未跑到的空窗期'
+        );
+        let literalBlockedErr: unknown = null;
+        try {
+          await requestTextViaProxy(
+            'http://160.79.104.10/hijack-live',
+            publicHttpUrl,
+            5000
+          );
+        } catch (err) {
+          literalBlockedErr = err;
+        }
+        assert.ok(
+          literalBlockedErr,
+          '空窗期内部端口被抢占时 IPv4 字面量请求必须被实时阻断'
+        );
+        assert.match(String(literalBlockedErr), /503/);
+        assert.equal(
+          isLocalProxyRefusedCause(literalBlockedErr, publicHttpUrl),
+          false,
+          '端口冲突阻断的 503 不应伪装为上游 ECONNREFUSED'
+        );
+        assert.equal(
+          svc.channels.claude.getState().phase,
+          'error',
+          '转发前实时核验发现内部端口被抢占后必须立即将通道切入 error 冲突态'
+        );
+        await assert.rejects(
+          requestTextViaProxy(
+            'https://160.79.104.10/hijack-live',
+            publicHttpUrl,
+            4000
+          ),
+          /503/
+        );
+        assert.equal(
+          hijackHits,
+          0,
+          '端口归属冲突空窗期内任何请求（含 IPv4 字面量）绝不得向抢占进程发出任何连接'
+        );
+      } finally {
+        await new Promise<void>((resolve) => hijackServer.close(() => resolve()));
+      }
+    });
     assert.equal(await svc.channels.claude.recoverListenerIfNeeded(), 'rebound');
     assert.equal(svc.channels.claude.getState().phase, 'ready');
     assert.equal(
@@ -1389,7 +1391,6 @@ app.whenReady().then(async () => {
       selectedClashProfileName: null,
       claudeForceIpv4: true,
       claudeExclusiveGuard: false,
-      killProcessesEnabled: false,
     });
     const unboundEngine = new ProbeEngine(
       unboundStore,
@@ -1503,7 +1504,6 @@ app.whenReady().then(async () => {
         dedicatedProxyPort: noLegacyPort,
         claudeForceIpv4: true,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const noLegacyEngine = new ProbeEngine(
         noLegacyStore,
@@ -1786,7 +1786,6 @@ app.whenReady().then(async () => {
         dedicatedProxyPort: legacyPort,
         claudeExclusiveGuard: false,
         claudeForceIpv4: true,
-        killProcessesEnabled: false,
       });
       const upgradeEngineRunning = new ProbeEngine(
         upgradeStoreRunning,
@@ -1861,7 +1860,6 @@ app.whenReady().then(async () => {
         dedicatedProxyPort: legacyPortIdle,
         claudeExclusiveGuard: false,
         claudeForceIpv4: true,
-        killProcessesEnabled: false,
       });
       const upgradeEngine = new ProbeEngine(
         upgradeStore,

@@ -3,7 +3,6 @@ import * as net from 'node:net';
 import {
   AlertPayload,
   AppConfig,
-  ClashRuntimeInfo,
   ProbeResult,
   UpdateStateSnapshot,
   WindowsLocaleState,
@@ -234,54 +233,38 @@ export interface GuardAlertInput {
   errorDetail?: string;
   killedProcesses?: string[];
   killError?: string;
-  source?: 'claude' | 'monitor';
+  source?: 'claude';
 }
 
 export function buildGuardAlertPayload(options: {
   input: GuardAlertInput;
   cfg: AppConfig;
-  clash: ClashRuntimeInfo;
   claudeNodeProbe: ProbeResult | null;
-  monitorLastProbe: ProbeResult | null;
   geoIp: GeoIpService;
   winLocale: WindowsLocaleState;
-}): AlertPayload | null {
-  const { input, cfg, clash, claudeNodeProbe, monitorLastProbe, geoIp, winLocale } = options;
-  const isClaudeSource = input.source === 'claude';
-  if (!isClaudeSource && !cfg.monitorAlertEnabled) {
-    return null;
-  }
+}): AlertPayload {
+  const { input, cfg, claudeNodeProbe, geoIp, winLocale } = options;
+  const refProbe = claudeNodeProbe;
 
-  const refProbe = isClaudeSource ? claudeNodeProbe : monitorLastProbe;
-
-  const selectedFullLabel = cfg.selectedClashNode
+  const activeNodeLabel = cfg.selectedClashNode
     ? cfg.selectedClashProfileName
       ? `${cfg.selectedClashProfileName} / ${cfg.selectedClashNode}`
       : cfg.selectedClashNode
     : null;
 
-  const activeNodeLabel = isClaudeSource
-    ? selectedFullLabel
-    : clash.connected
-    ? clash.activeProfileName && clash.activeNode
-      ? `${clash.activeProfileName} / ${clash.activeNode}`
-      : clash.activeNode || clash.mode
+  const claudeSplitGeoCode = refProbe
+    ? isValidIsoCountryCode(refProbe.claudeTraceCountryCode)
+      ? refProbe.claudeTraceCountryCode.toUpperCase()
+      : refProbe.regionMismatchDetail && refProbe.claudeTraceIp
+      ? (() => {
+          const g = geoIp.lookup(refProbe.claudeTraceIp);
+          return isValidIsoCountryCode(g.countryCode) ? g.countryCode.toUpperCase() : null;
+        })()
+      : null
     : null;
 
-  const claudeSplitGeoCode =
-    isClaudeSource && refProbe
-      ? isValidIsoCountryCode(refProbe.claudeTraceCountryCode)
-        ? refProbe.claudeTraceCountryCode.toUpperCase()
-        : refProbe.regionMismatchDetail && refProbe.claudeTraceIp
-        ? (() => {
-            const g = geoIp.lookup(refProbe.claudeTraceIp);
-            return isValidIsoCountryCode(g.countryCode) ? g.countryCode.toUpperCase() : null;
-          })()
-        : null
-      : null;
-
   const { actualCode, actualName, actualIp } = resolveAlertActualMismatchFields({
-    isClaudeSource,
+    isClaudeSource: true,
     alertType: input.alertType,
     expectedCode: input.expectedCode,
     explicitActualIp: input.actualIp,
@@ -290,7 +273,7 @@ export function buildGuardAlertPayload(options: {
   });
 
   return {
-    source: input.source,
+    source: 'claude',
     alertType: input.alertType,
     expectedCode: input.expectedCode,
     expectedName: input.expectedName,
@@ -309,26 +292,6 @@ export function buildGuardAlertPayload(options: {
     sysRegionName: winLocale.regionName,
     sysTimeZoneDisplay: winLocale.timeZoneDisplayName,
     soundEnabled: cfg.alertSoundEnabled,
-    timestamp: Date.now(),
-  };
-}
-
-export function buildRecoveredAlertPayload(
-  cfg: AppConfig,
-  lastProbe: ProbeResult
-): AlertPayload {
-  const targetCode = cfg.defaultCountryCode || lastProbe.countryCode;
-  return {
-    source: 'monitor',
-    alertType: 'recovered',
-    expectedCode: targetCode,
-    expectedName: getCountryNameZh(targetCode),
-    actualCode: lastProbe.countryCode,
-    actualName: lastProbe.countryName,
-    actualIp: lastProbe.ip,
-    viaChannel: lastProbe.viaChannel,
-    triggerReason: 'Clash 选中通道地区与系统时区/区域已恢复一致',
-    soundEnabled: false,
     timestamp: Date.now(),
   };
 }

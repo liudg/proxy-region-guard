@@ -6,10 +6,10 @@ import * as net from 'node:net';
 import * as yaml from 'js-yaml';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PrivateProxyService } from '../electron/kernel';
-import { SubscriptionCatalog, readYaml, ClashMonitor, mihomoRequest } from '../electron/clash';
+import { SubscriptionCatalog, readYaml, mihomoRequest } from '../electron/clash';
 import { requestTextViaProxy } from '../electron/net';
-import { ConfigStore, GeoIpService } from '../electron/system';
-import { ProbeEngine } from '../electron/guard';
+import { probeOnceViaChannel } from '../electron/probe';
+import { GeoIpService } from '../electron/system';
 import { isValidIsoCountryCode } from '../src/shared/countries';
 
 const directory = process.env.GUARD_TEST_DATA!;
@@ -19,22 +19,23 @@ let service: PrivateProxyService;
 
 async function verifyProbeSources(port: number): Promise<void> {
   const aws = 'https://checkip.amazonaws.com';
-  const config = new ConfigStore();
-  config.update({
-    proxyMode: 'manual', manualProxy: { protocol: 'http', host: '127.0.0.1', port },
-    customProbeUrl: aws, killProcessesEnabled: false, claudeExclusiveGuard: false,
-  });
+  const proxyUrl = `http://127.0.0.1:${port}`;
   const geo = new GeoIpService();
-  const engine = new ProbeEngine(config, geo, new ClashMonitor(null), service);
-  const ip = (await requestTextViaProxy(aws, `http://127.0.0.1:${port}`, 8000)).trim();
+  const ip = (await requestTextViaProxy(aws, proxyUrl, 8000)).trim();
   assert.ok(net.isIP(ip));
   assert.equal(geo.lookup(ip).countryCode, 'UNKNOWN');
-  const traced = await engine.checkNow();
-  assert.ok(isValidIsoCountryCode(traced.lastProbe?.edgeLoc), traced.lastError || '未获得回显服务的地区');
+  const traced = await probeOnceViaChannel({
+    proxyUrl,
+    viaChannel: `测试通道 (${proxyUrl})`,
+    timeoutMs: 6000,
+    defaultErrMsg: '探测失败',
+    customProbeUrl: aws,
+    geoIp: geo,
+  });
+  assert.ok(isValidIsoCountryCode(traced.result?.edgeLoc), traced.errMsg || '未获得回显服务的地区');
   console.log('通过：纯 IP 来源缺少离线地区记录时，后续来源返回有效地区');
 
   await geo.init(process.cwd());
-  config.update({ customProbeUrl: '' });
   const kernelDir = path.join(directory, 'kernels', 'antigravity');
   const lease = JSON.parse(fs.readFileSync(path.join(kernelDir, 'runtime.json'), 'utf8'));
   const kernelConfig = readYaml(path.join(kernelDir, lease.revision, 'config.yaml'));
@@ -44,8 +45,15 @@ async function verifyProbeSources(port: number): Promise<void> {
   const payload = yaml.dump({ ...kernelConfig, rules: [...rules, ...kernelConfig.rules] });
   await mihomoRequest(lease.endpoint, '/configs?force=true', 'PUT', { payload });
   const startedAt = Date.now();
-  const last = await engine.checkNow();
-  assert.ok(isValidIsoCountryCode(last.lastProbe?.countryCode), last.lastError || '最后一个探测来源未返回地区');
+  const last = await probeOnceViaChannel({
+    proxyUrl,
+    viaChannel: `测试通道 (${proxyUrl})`,
+    timeoutMs: 6000,
+    defaultErrMsg: '探测失败',
+    includeCustom: false,
+    geoIp: geo,
+  });
+  assert.ok(isValidIsoCountryCode(last.result?.countryCode), last.errMsg || '最后一个探测来源未返回地区');
   assert.ok(Date.now() - startedAt < 16000, '首轮探测必须在通道时限内完成');
   console.log('通过：前四个独立探测地址均无法访问时，首轮通过第五个来源取得出口地区');
 }

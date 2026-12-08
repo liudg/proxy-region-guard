@@ -2,7 +2,6 @@ import React from 'react';
 import {
   AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -10,23 +9,38 @@ import {
   FolderOpen,
   Info,
   Play,
+  Plus,
   Radio,
   RefreshCw,
   Rocket,
   Square,
+  Terminal,
+  Trash2,
 } from 'lucide-react';
+import { PRESET_DEDICATED_CLI_COMMANDS } from '../../shared/cliCommands';
 import { AppStateSnapshot } from '../../shared/types';
 import { ClashNodeSelector } from '../ClashNodeSelector';
 import { CountryFlag } from '../CountryFlag';
 import { PrivateKernelStatus } from '../PrivateKernelStatus';
 import { FeedbackMessage, PendingAgConfirm } from './dashboardTypes';
 
+const PRESET_CLI_DESCRIPTIONS: Record<string, string> = {
+  codex: 'OpenAI Codex CLI',
+  gemini: 'Google Gemini CLI',
+  agy: 'Antigravity CLI',
+};
+
 export interface AntigravityLauncherPaneProps {
   state: AppStateSnapshot;
   clashHeaderBadgeText: string;
   isSwitchingAgNode: boolean;
   isLaunchingAg: boolean;
+  isRefreshingCli: boolean;
+  isUpdatingCli: boolean;
   copiedAgIp: boolean;
+  copiedAgProxy: boolean;
+  customCliInput: string;
+  customCliErr: string | null;
   agFeedback: FeedbackMessage | null;
   pendingAgConfirm: PendingAgConfirm;
   isAgSettingsExpanded: boolean;
@@ -36,10 +50,15 @@ export interface AntigravityLauncherPaneProps {
   onSelectNode: (node: string | null, profileUid: string | null) => void;
   onProbeNode: () => void;
   onCopyIp: () => void;
+  onCopyProxyUrl: () => void;
   onLaunch: () => void;
   onTerminate: () => void;
   onConfirmAction: () => void;
   onCancelConfirm: () => void;
+  onToggleDedicatedCli: (command: string, enabled: boolean) => void;
+  onChangeCustomCliInput: (val: string) => void;
+  onAddCustomCli: () => void;
+  onRefreshCliState: () => void;
   onToggleSettings: () => void;
   onChangeDedicatedPortInput: (val: string) => void;
   onSaveDedicatedPort: () => void;
@@ -52,7 +71,12 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
   clashHeaderBadgeText,
   isSwitchingAgNode,
   isLaunchingAg,
+  isRefreshingCli,
+  isUpdatingCli,
   copiedAgIp,
+  copiedAgProxy,
+  customCliInput,
+  customCliErr,
   agFeedback,
   pendingAgConfirm,
   isAgSettingsExpanded,
@@ -62,21 +86,34 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
   onSelectNode,
   onProbeNode,
   onCopyIp,
+  onCopyProxyUrl,
   onLaunch,
   onTerminate,
   onConfirmAction,
   onCancelConfirm,
+  onToggleDedicatedCli,
+  onChangeCustomCliInput,
+  onAddCustomCli,
+  onRefreshCliState,
   onToggleSettings,
   onChangeDedicatedPortInput,
   onSaveDedicatedPort,
   onClearExePath,
   onBrowseExePath,
 }) => {
-  const { config, clashInfo, antigravityState } = state;
+  const { config, clashInfo, antigravityState, cliState } = state;
+
+  const cliStatusByCmd = new Map(
+    cliState.dedicatedClis.map((item) => [item.command, item])
+  );
+  const presetSet = new Set<string>(PRESET_DEDICATED_CLI_COMMANDS);
+  const customEnabledClis = cliState.dedicatedClis.filter(
+    (item) => !presetSet.has(item.command)
+  );
 
   return (
-    <>
-      {/* 1. Antigravity 专属 Clash 节点选择卡 */}
+    <div className="tab-pane">
+      {/* 1. 共用专属节点与出口状态卡 */}
       <section className="panel-card">
         <div className="panel-card-header">
           <div className="panel-title">
@@ -86,7 +123,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                 state.privateChannels.antigravity.phase === 'ready' ? 'pulse-green' : ''
               }
             />
-            <span>1. Antigravity 私有代理节点</span>
+            <span>专属代理节点（Antigravity & 通用 CLI 共用）</span>
           </div>
           <span
             className={`mini-badge ${
@@ -98,7 +135,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
         </div>
 
         <ClashNodeSelector
-          appLabel="Antigravity"
+          appLabel="专属代理"
           clashInfo={clashInfo}
           selectedNode={config.antigravityClashNode}
           selectedProfileUid={config.antigravityClashProfileUid}
@@ -120,78 +157,8 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
             订阅读取失败：{error}
           </p>
         ))}
-      </section>
 
-      {/* 2. Antigravity 纯代理启动主控卡 */}
-      <section
-        className={`hero-card ag-hero-card ${
-          antigravityState.running && antigravityState.proxiedSession
-            ? 'status-ok'
-            : antigravityState.canLaunch
-            ? 'status-checking'
-            : ''
-        }`}
-      >
-        <div className="hero-top-row">
-          <div
-            className={`status-pill ${
-              antigravityState.running && antigravityState.proxiedSession
-                ? 'status-ok'
-                : antigravityState.running
-                ? 'status-error'
-                : antigravityState.canLaunch
-                ? 'status-checking'
-                : 'status-unset'
-            }`}
-          >
-            {antigravityState.running && antigravityState.proxiedSession ? (
-              <>
-                <CheckCircle2 size={17} />
-                <span>
-                  Antigravity 代理运行中 ({antigravityState.totalProcessCount} 个进程)
-                </span>
-              </>
-            ) : antigravityState.running ? (
-              <>
-                <Info size={17} />
-                <span>
-                  Antigravity 外部运行中 ({antigravityState.totalProcessCount} 个进程)
-                </span>
-              </>
-            ) : antigravityState.canLaunch ? (
-              <>
-                <Rocket size={17} />
-                <span>专属代理已就绪 · 可启动 Antigravity</span>
-              </>
-            ) : (
-              <>
-                <Radio size={17} />
-                <span>待配置 Antigravity 启动代理节点</span>
-              </>
-            )}
-          </div>
-
-          <button
-            className="btn-refresh"
-            disabled={
-              !config.antigravityClashNode ||
-              antigravityState.isProbingNode ||
-              isSwitchingAgNode
-            }
-            onClick={onProbeNode}
-            title="仅测试所选节点的出口 IP 与国家，不触发任何报警或拦截"
-          >
-            <RefreshCw
-              className={antigravityState.isProbingNode ? 'spin' : ''}
-              size={14}
-            />
-            <span>
-              {antigravityState.isProbingNode ? '测速中...' : '刷新节点出口'}
-            </span>
-          </button>
-        </div>
-
-        {/* 所选节点出口信息展示（纯展示，无任何监控/时区拦截） */}
+        {/* 节点出口概览条 */}
         <div
           className={`ag-node-exit-card ${
             antigravityState.nodeProbe?.regionMismatchDetail ||
@@ -237,31 +204,26 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                           ? ` (${antigravityState.nodeProbe.googleCountryCode})`
                           : ''}
                       </span>
-                    ) : antigravityState.nodeProbe.regionMismatchDetail ? (
-                      <span
-                        className="target-verify-pill mismatch"
-                        title={antigravityState.nodeProbe.regionMismatchDetail}
-                      >
-                        ⚠️ Google地区异常
-                      </span>
                     ) : antigravityState.nodeProbe.googleCountryCode ? (
-                      <span
-                        className="target-verify-pill verified"
-                        title={
-                          antigravityState.nodeProbe.googleAiSupported === true
-                            ? '已通过 Google 地区与 NotebookLM 可用性探测（仅供参考，不含 Antigravity 账号归属地校验）'
-                            : '已通过 Google 目标服务真实地区校验'
-                        }
-                      >
+                      <span className="target-verify-pill verified">
                         ✓ Google验证: {antigravityState.nodeProbe.googleCountryCode}
                       </span>
                     ) : null}
-                    <span className="ag-node-tag ellipsis">
-                      {config.antigravityClashNode}
-                    </span>
+                    <button
+                      type="button"
+                      className="btn-refresh btn-refresh-compact"
+                      disabled={antigravityState.isProbingNode || isSwitchingAgNode}
+                      onClick={onProbeNode}
+                    >
+                      <RefreshCw
+                        className={antigravityState.isProbingNode ? 'spin' : ''}
+                        size={12}
+                      />
+                      <span>{antigravityState.isProbingNode ? '测速中' : '刷新出口'}</span>
+                    </button>
                   </div>
                   <div className="ag-exit-ip-row">
-                    <span className="ip-label">节点出口 IP:</span>
+                    <span className="ip-label">出口 IP:</span>
                     <code className="ip-code">{antigravityState.nodeProbe.ip}</code>
                     <button
                       className="btn-icon-tiny"
@@ -270,121 +232,114 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                     >
                       {copiedAgIp ? <Check size={12} /> : <Copy size={12} />}
                     </button>
+                    <button
+                      type="button"
+                      className="proxy-copy-pill"
+                      onClick={onCopyProxyUrl}
+                      title="点击复制本地 HTTP 代理地址"
+                    >
+                      {copiedAgProxy ? <Check size={11} /> : <Copy size={11} />}
+                      <span>127.0.0.1:{config.antigravityDedicatedPort}</span>
+                    </button>
                     <span className="latency-tag">
                       {antigravityState.nodeProbe.latencyMs} ms
                     </span>
                   </div>
                 </div>
               </div>
-            ) : antigravityState.isProbingNode ? (
-              <div className="ag-exit-placeholder">
-                <RefreshCw className="spin" size={15} />
-                <span>
-                  正在通过专属端口 127.0.0.1:{config.antigravityDedicatedPort}{' '}
-                  获取节点 [{config.antigravityClashNode}] 出口信息并校验 Google 真实地区...
-                </span>
-              </div>
             ) : (
-              <div className="ag-exit-placeholder">
-                <Info size={15} />
-                <span>
-                  {antigravityState.nodeProbeError ||
-                    `已选定节点 [${config.antigravityClashNode}]，点击右上角「刷新节点出口」可查看出口 IP`}
-                </span>
+              <div className="ag-exit-placeholder-row">
+                <div className="ag-exit-placeholder">
+                  {antigravityState.isProbingNode ? (
+                    <>
+                      <RefreshCw className="spin" size={15} />
+                      <span>
+                        正在通过 127.0.0.1:{config.antigravityDedicatedPort} 检测节点出口...
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Info size={15} />
+                      <span>
+                        {antigravityState.nodeProbeError ||
+                          `已选定 [${config.antigravityClashNode}]，可点击右侧刷新出口`}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn-refresh btn-refresh-compact"
+                  disabled={antigravityState.isProbingNode || isSwitchingAgNode}
+                  onClick={onProbeNode}
+                >
+                  <RefreshCw
+                    className={antigravityState.isProbingNode ? 'spin' : ''}
+                    size={12}
+                  />
+                  <span>刷新出口</span>
+                </button>
               </div>
             )
           ) : (
             <div className="ag-exit-placeholder">
               <Radio size={15} />
-              <span>请先在上方下拉框选择要为 Antigravity 绑定的 Clash 代理节点</span>
+              <span>请先在上方选择要为 Antigravity 与通用 Agent CLI 绑定的代理节点</span>
             </div>
           )}
         </div>
 
-        {antigravityState.nodeProbe?.regionMismatchDetail && (
-          <div className="ag-warn-banner">
-            <AlertTriangle size={14} />
-            <span>
-              <strong>
-                {antigravityState.nodeProbe.googleCountryCode &&
-                antigravityState.nodeProbe.googleCountryCode.toUpperCase() !==
-                  antigravityState.nodeProbe.countryCode.toUpperCase()
-                  ? '假地区 / 送中节点预警：'
-                  : 'NotebookLM 地区受限预警：'}
-              </strong>
-              {antigravityState.nodeProbe.regionMismatchDetail}
-              ，Antigravity 可能会报错地区不受支持，建议更换其他节点。
-            </span>
+        {agFeedback && (
+          <div className={`locale-feedback ${agFeedback.ok ? 'ok' : 'err'}`}>
+            {agFeedback.ok ? <Check size={14} /> : <AlertTriangle size={14} />}
+            <span>{agFeedback.text}</span>
           </div>
         )}
+      </section>
 
-        {/* 全进程代理覆盖状态明细：Antigravity.exe + language_server.exe */}
-        <div className="ag-process-grid">
-          <div
-            className={`ag-proc-box ${
-              antigravityState.uiProcessCount > 0 ? 'active' : ''
+      {/* 2. 桌面应用：Antigravity 启动卡 */}
+      <section className="panel-card">
+        <div className="panel-card-header">
+          <div className="panel-title">
+            <Rocket size={15} />
+            <span>Antigravity 桌面应用</span>
+          </div>
+          <span
+            className={`mini-badge ${
+              antigravityState.running && antigravityState.proxiedSession
+                ? 'connected'
+                : antigravityState.running
+                ? 'warn-badge'
+                : 'neutral'
             }`}
           >
-            <div className="ag-proc-header">
-              <code>Antigravity.exe</code>
-              <span
-                className={`ag-proc-badge ${
-                  antigravityState.uiProcessCount > 0 ? 'on' : 'off'
-                }`}
-              >
-                {antigravityState.uiProcessCount > 0
-                  ? `运行中 ×${antigravityState.uiProcessCount}`
-                  : '未运行'}
-              </span>
-            </div>
-          </div>
-
-          <div
-            className={`ag-proc-box ${
-              antigravityState.languageServerCount > 0 ? 'active' : ''
-            }`}
-          >
-            <div className="ag-proc-header">
-              <code>language_server.exe</code>
-              <span
-                className={`ag-proc-badge ${
-                  antigravityState.languageServerCount > 0 ? 'on' : 'off'
-                }`}
-              >
-                {antigravityState.languageServerCount > 0
-                  ? `运行中 ×${antigravityState.languageServerCount}`
-                  : '未运行'}
-              </span>
-            </div>
-          </div>
+            {antigravityState.running && antigravityState.proxiedSession
+              ? `代理运行中 (${antigravityState.totalProcessCount} 进程)`
+              : antigravityState.running
+              ? '外部启动（未注入代理）'
+              : antigravityState.detectedExePath
+              ? '未运行'
+              : '未安装'}
+          </span>
         </div>
 
-        {/* 外部直连运行提示或未就绪指引 */}
         {antigravityState.running && !antigravityState.proxiedSession && (
           <div className="ag-info-banner">
             <Info size={14} />
             <span>
-              当前 Antigravity 由外部启动，可点击下方按钮重启以绑定专属代理通道。
+              当前 Antigravity 由外部直接启动，点击下方按钮重启即可注入上方专属代理节点。
             </span>
           </div>
         )}
 
-        {!antigravityState.canLaunch && antigravityState.launchHint && (
-          <div className="ag-info-banner">
-            <Info size={14} />
-            <span>{antigravityState.launchHint}</span>
-          </div>
-        )}
-
-        {/* 运行中重启/强杀二次确认栏 */}
         {pendingAgConfirm && (
           <div className="inline-confirm-bar">
             <div className="confirm-bar-text">
               <AlertTriangle size={15} />
               <span>
                 {pendingAgConfirm === 'restart'
-                  ? '重启将强制终止当前 Antigravity.exe 与 language_server.exe 进程树并重新拉起，请确认已保存代码更改。'
-                  : '将强制终止全部 Antigravity.exe 与 language_server.exe 进程，请确认已保存工作内容。'}
+                  ? '重启将关闭当前 Antigravity 与 language_server 进程并重新注入代理启动，请确认已保存代码更改。'
+                  : '将关闭全部 Antigravity 与 language_server 进程，请确认已保存工作内容。'}
               </span>
             </div>
             <div className="confirm-bar-actions">
@@ -407,7 +362,6 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
           </div>
         )}
 
-        {/* 启动 / 重启 / 停止按钮行 */}
         <div className="claude-launch-actions">
           <button
             className={`btn-launch-claude ${
@@ -421,17 +375,17 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
             {isLaunchingAg ? (
               <>
                 <RefreshCw className="spin" size={16} />
-                <span>正在绑定代理并拉起 Antigravity...</span>
+                <span>正在注入代理并拉起 Antigravity...</span>
               </>
             ) : (
               <>
                 <Play size={16} />
                 <span>
                   {antigravityState.running && antigravityState.proxiedSession
-                    ? '重启 Antigravity（重新拉起）'
+                    ? '重启 Antigravity'
                     : antigravityState.running
-                    ? '重启 Antigravity 并注入专属代理参数'
-                    : '通过指定节点启动 Antigravity'}
+                    ? '重启并注入专属代理'
+                    : '通过专属节点启动 Antigravity'}
                 </span>
               </>
             )}
@@ -444,20 +398,177 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
               title="关闭 Antigravity.exe 及 language_server.exe 进程"
             >
               <Square size={14} />
-              <span>关闭进程</span>
+              <span>关闭应用</span>
             </button>
           )}
         </div>
-
-        {agFeedback && (
-          <div className={`locale-feedback ${agFeedback.ok ? 'ok' : 'err'}`}>
-            {agFeedback.ok ? <Check size={14} /> : <AlertTriangle size={14} />}
-            <span>{agFeedback.text}</span>
-          </div>
-        )}
       </section>
 
-      {/* 3. Antigravity 客户端路径与专属端口设置卡（默认折叠） */}
+      {/* 3. 终端 Agent CLI 接管卡（内置预设 + 自定义命令） */}
+      <section className="panel-card">
+        <div className="panel-card-header">
+          <div className="panel-title">
+            <Terminal size={15} />
+            <span>终端 Agent CLI 接管</span>
+            {cliState.totalDedicatedActiveSessions > 0 && (
+              <span className="mini-badge connected">
+                运行中 ×{cliState.totalDedicatedActiveSessions}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-refresh btn-refresh-compact"
+            disabled={isRefreshingCli || isUpdatingCli}
+            onClick={onRefreshCliState}
+            title="重新扫描本机 CLI 安装状态并同步用户 PATH 垫片"
+          >
+            <RefreshCw className={isRefreshingCli || isUpdatingCli ? 'spin' : ''} size={12} />
+            <span>刷新检测</span>
+          </button>
+        </div>
+
+        <p className="cli-section-desc">
+          开启后，在任意新开终端执行对应命令会自动绑定上方专属节点（保留本地回环直连，不锁时区，退出卫士后依然保持可用；已打开的旧终端需重新打开一次）。
+        </p>
+
+        {cliState.pathSyncError && (
+          <div className="locale-feedback err">
+            <AlertTriangle size={14} />
+            <span>{cliState.pathSyncError}</span>
+          </div>
+        )}
+
+        {/* 预设常用 CLI 快捷开关 */}
+        <div className="cli-preset-list">
+          {PRESET_DEDICATED_CLI_COMMANDS.map((cmd) => {
+            const enabled = config.dedicatedCliCommands.includes(cmd);
+            const itemStatus = cliStatusByCmd.get(cmd);
+            return (
+              <div className="cli-command-row" key={cmd}>
+                <div className="cli-command-left">
+                  <code className="cli-cmd-pill">{cmd}</code>
+                  <span className="cli-cmd-desc">
+                    {PRESET_CLI_DESCRIPTIONS[cmd] || cmd}
+                  </span>
+                  {enabled && itemStatus && (
+                    <span
+                      className={`mini-badge ${
+                        itemStatus.shadowedByPath
+                          ? 'warn-badge'
+                          : itemStatus.detectedTargetPath
+                          ? 'neutral'
+                          : 'warn-badge'
+                      }`}
+                      title={
+                        itemStatus.shadowedByPath
+                          ? `被系统 PATH 中的 ${itemStatus.shadowedByPath} 优先遮蔽`
+                          : itemStatus.detectedTargetPath ||
+                            `尚未在本机 PATH 中检测到 ${cmd}，安装后自动生效`
+                      }
+                    >
+                      {itemStatus.shadowedByPath
+                        ? '路径被遮蔽'
+                        : itemStatus.detectedTargetPath
+                        ? '已识别'
+                        : '未安装'}
+                    </span>
+                  )}
+                  {itemStatus && itemStatus.activeSessions > 0 && (
+                    <span className="mini-badge connected">
+                      运行中 ×{itemStatus.activeSessions}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  disabled={isUpdatingCli}
+                  checked={enabled}
+                  onChange={(e) => onToggleDedicatedCli(cmd, e.target.checked)}
+                />
+              </div>
+            );
+          })}
+
+          {/* 用户添加的自定义 CLI 命令 */}
+          {customEnabledClis.map((item) => (
+            <div className="cli-command-row" key={item.command}>
+              <div className="cli-command-left">
+                <code className="cli-cmd-pill">{item.command}</code>
+                <span className="cli-cmd-desc">自定义 Agent CLI</span>
+                <span
+                  className={`mini-badge ${
+                    item.shadowedByPath
+                      ? 'warn-badge'
+                      : item.detectedTargetPath
+                      ? 'neutral'
+                      : 'warn-badge'
+                  }`}
+                  title={
+                    item.shadowedByPath
+                      ? `被系统 PATH 中的 ${item.shadowedByPath} 优先遮蔽`
+                      : item.detectedTargetPath ||
+                        `尚未在本机 PATH 中检测到 ${item.command}，安装后自动生效`
+                  }
+                >
+                  {item.shadowedByPath
+                    ? '路径被遮蔽'
+                    : item.detectedTargetPath
+                    ? '已识别'
+                    : '未安装'}
+                </span>
+                {item.activeSessions > 0 && (
+                  <span className="mini-badge connected">
+                    运行中 ×{item.activeSessions}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn-remove-pattern"
+                disabled={isUpdatingCli}
+                onClick={() => onToggleDedicatedCli(item.command, false)}
+                title={`移除 "${item.command}" 命令接管`}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {/* 添加自定义 CLI 命令输入框 */}
+        <div className="custom-cli-add-group">
+          <div className="custom-cli-input-row">
+            <input
+              type="text"
+              value={customCliInput}
+              onChange={(e) => onChangeCustomCliInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onAddCustomCli();
+              }}
+              placeholder="添加其它 CLI 命令名（例如 aider、opencode）"
+            />
+            <button
+              type="button"
+              className="btn-save-inline"
+              disabled={isUpdatingCli}
+              onClick={onAddCustomCli}
+            >
+              <Plus size={13} />
+              <span>添加接管</span>
+            </button>
+          </div>
+          {customCliErr && (
+            <div className="pattern-hint err">
+              <AlertTriangle size={12} />
+              <span>{customCliErr}</span>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 4. 端口与客户端路径设置卡（默认折叠） */}
       <section
         className={`panel-card collapsible-card ${
           isAgSettingsExpanded ? 'expanded' : 'collapsed'
@@ -477,7 +588,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
         >
           <div className="panel-title">
             <Cpu size={15} />
-            <span>客户端路径与专属端口设置</span>
+            <span>监听端口与客户端路径</span>
           </div>
           <div className="collapsible-header-right">
             <span className="mini-badge neutral">
@@ -497,7 +608,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
           <div className="collapsible-body">
             <div className="claude-exe-path-box">
               <div className="exe-path-header">
-                <span>Antigravity 专属代理监听端口（与 Claude 端口独立）：</span>
+                <span>专属代理监听端口（与 Claude 端口独立）：</span>
               </div>
               <div className="exe-path-row">
                 <code className="exe-path-code">127.0.0.1 :</code>
@@ -524,7 +635,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
 
             <div className="claude-exe-path-box">
               <div className="exe-path-header">
-                <span>Antigravity.exe 路径：</span>
+                <span>Antigravity.exe 路径（可选）：</span>
                 {config.antigravityExePath && (
                   <button className="btn-link-clear" onClick={onClearExePath}>
                     恢复自动探测
@@ -539,7 +650,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                   }
                 >
                   {antigravityState.detectedExePath ||
-                    '未检测到 Antigravity.exe，请点击右侧手动浏览选择'}
+                    '未检测到 Antigravity.exe，如需可点击右侧手动选择'}
                 </code>
                 <button className="btn-save-inline" onClick={onBrowseExePath}>
                   <FolderOpen size={13} />
@@ -550,6 +661,6 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
           </div>
         )}
       </section>
-    </>
+    </div>
   );
 };

@@ -1,9 +1,17 @@
 import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { resolveWindowsPowerShellExe } from '../system/winShell';
 import { KernelLease } from './kernelTypes';
 
 const execute = promisify(execFile);
+
+function buildCleanPowerShellEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const clean = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')
+  );
+  return { ...clean, ...extra };
+}
 
 export async function verifyKernelProcessIdentity(
   directory: string,
@@ -11,7 +19,7 @@ export async function verifyKernelProcessIdentity(
   lease: Pick<KernelLease, 'pid' | 'revision'>
 ): Promise<void> {
   const result = await execute(
-    'powershell.exe',
+    resolveWindowsPowerShellExe(),
     [
       '-NoProfile',
       '-NonInteractive',
@@ -20,7 +28,7 @@ export async function verifyKernelProcessIdentity(
     ],
     {
       windowsHide: true,
-      env: { ...process.env, GUARD_KERNEL_PID: String(lease.pid) },
+      env: buildCleanPowerShellEnv({ GUARD_KERNEL_PID: String(lease.pid) }),
       timeout: 5000,
     }
   );
@@ -42,8 +50,11 @@ export async function getLocalPortOwnerPids(
   port: number,
   signal?: AbortSignal
 ): Promise<number[]> {
+  if (!(process.env.PATH || process.env.Path || '').trim()) {
+    throw new Error('系统 PATH 环境变量为空，无法调用端口归属查询工具');
+  }
   const result = await execute(
-    'powershell.exe',
+    resolveWindowsPowerShellExe(),
     [
       '-NoProfile',
       '-NonInteractive',
@@ -52,7 +63,7 @@ export async function getLocalPortOwnerPids(
     ],
     {
       windowsHide: true,
-      env: { ...process.env, GUARD_KERNEL_PORT: String(port) },
+      env: buildCleanPowerShellEnv({ GUARD_KERNEL_PORT: String(port) }),
       timeout: 10000,
       signal,
     }

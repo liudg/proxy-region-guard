@@ -158,9 +158,21 @@ export function validateSavedChannel(saved: SavedChannel): void {
   }
 }
 
+export const NON_CLAUDE_CHANNEL_REJECT_RULES = [
+  'DOMAIN-SUFFIX,claude.ai,REJECT',
+  'DOMAIN-SUFFIX,anthropic.com,REJECT',
+  'DOMAIN-SUFFIX,claude.com,REJECT',
+  'DOMAIN-SUFFIX,claudeusercontent.com,REJECT',
+  'DOMAIN-SUFFIX,claudemcpcontent.com,REJECT',
+  'IP-CIDR,160.79.104.0/21,REJECT,no-resolve',
+  'IP-CIDR,153.61.208.0/20,REJECT,no-resolve',
+  'IP-CIDR6,2607:6bc0::/48,REJECT,no-resolve',
+] as const;
+
 export function buildMihomoKernelConfig(
   saved: SavedChannel,
-  endpoint: MihomoEndpoint
+  endpoint: MihomoEndpoint,
+  channel: PrivateChannelId = 'claude'
 ): Record<string, unknown> {
   const snapshot = saved.snapshot;
   const policy =
@@ -170,7 +182,12 @@ export function buildMihomoKernelConfig(
   if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
     throw new Error('节点 DNS 策略格式无效');
   }
-  if (Object.keys(policy).some((key) => key.includes('rule-set:') || key.includes('geosite:'))) {
+  if (
+    Object.keys(policy).some((key) => {
+      const lower = key.toLowerCase();
+      return lower.includes('rule-set:') || lower.includes('geosite:');
+    })
+  ) {
     throw new Error('节点 DNS 策略包含外部规则集，请将节点域名解析配置为明确域名');
   }
   const resolvers = snapshot.dns['proxy-server-nameserver'] ||
@@ -184,28 +201,47 @@ export function buildMihomoKernelConfig(
   if (!mihomoPort || !Number.isInteger(mihomoPort) || mihomoPort < 1 || mihomoPort > 65535) {
     throw new Error('私有内核监听端口无效');
   }
-  const proxies = snapshot.proxies.map((proxy) =>
-    proxy['ip-version'] ? { ...proxy } : { ...proxy, 'ip-version': 'ipv4-prefer' }
-  );
+  const isClaudeChannel = channel === 'claude';
+  const proxies = snapshot.proxies.map((proxy) => {
+    const withIpVersion = proxy['ip-version'] ? { ...proxy } : { ...proxy, 'ip-version': 'ipv4-prefer' };
+    // Claude 通道禁用 SOCKS5 UDP/QUIC，确保所有请求统一经由 TCP TLS 出站，与 HTTPS 出口锁定基线严格一致
+    return isClaudeChannel ? { ...withIpVersion, udp: false } : withIpVersion;
+  });
+  const crossChannelRejectRules = !isClaudeChannel ? [...NON_CLAUDE_CHANNEL_REJECT_RULES] : [];
   const rules = ipv4Only
     ? [
+        ...crossChannelRejectRules,
         `IP-CIDR6,::1/128,${outbound},no-resolve`,
         'IP-CIDR6,::/0,REJECT,no-resolve',
         `MATCH,${outbound}`,
       ]
-    : [`MATCH,${outbound}`];
+    : [...crossChannelRejectRules, `MATCH,${outbound}`];
   return {
     'mixed-port': mihomoPort,
     'bind-address': '127.0.0.1',
     'allow-lan': false,
     mode: 'rule',
     ipv6: true,
-    'tcp-concurrent': true,
+    'tcp-concurrent': !isClaudeChannel,
     'log-level': 'warning',
     'find-process-mode': 'off',
     'external-controller-pipe': endpoint.pipePath,
     secret: endpoint.secret,
     tun: { enable: false },
+    ...(!isClaudeChannel
+      ? {
+          sniffer: {
+            enable: true,
+            'force-dns-mapping': true,
+            'parse-pure-ip': true,
+            'override-destination': false,
+            sniff: {
+              TLS: { ports: [443, 8443] },
+              HTTP: { ports: [80, 8080], 'override-destination': false },
+            },
+          },
+        }
+      : {}),
     profile: { 'store-selected': false, 'store-fake-ip': false },
     dns: {
       enable: true,
@@ -247,7 +283,7 @@ export async function prepareKernelRevision(
     pipePath: `\\\\.\\pipe\\proxy-region-guard-${channel}-${randomUUID()}`,
     secret: randomBytes(32).toString('hex'),
   };
-  const configuration = buildMihomoKernelConfig(saved, endpoint);
+  const configuration = buildMihomoKernelConfig(saved, endpoint, channel);
   fs.writeFileSync(
     path.join(revisionDirectory, 'config.yaml'),
     yaml.dump(configuration, { noRefs: true, lineWidth: -1 }),

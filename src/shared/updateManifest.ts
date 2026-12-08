@@ -27,6 +27,8 @@ export interface SignedExtractedAssetEntry extends SignedAssetEntry {
   uncompressedSha256: string;
 }
 
+export const CURRENT_UPDATE_MANIFEST_SCHEMA_VERSION = 2;
+
 export interface UpdateReleaseManifest {
   schemaVersion: 2;
   version: string;

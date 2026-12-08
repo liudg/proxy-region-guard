@@ -6,13 +6,10 @@ import {
   DEFAULT_CHINA_TIMEZONE_ID,
   hasOfflineTimeZoneMapping,
   isMultiTimeZoneCountry,
-  isWindowsLocaleMatchingCountry,
   resolveWindowsTimeZoneForCountry,
 } from '../../src/shared/timezones';
 import {
   applyWindowsTimeZoneAndRegion,
-  assertProcessesStopped,
-  CLAUDE_DESKTOP_PROCESS_PATTERNS,
   createUnreadableWindowsLocaleState,
   ProcessKillReport,
   queryExactExitIanaTimeZone,
@@ -20,13 +17,11 @@ import {
 } from '../system';
 import { ClaudeGuardController } from './claudeGuardController';
 import { GuardRuntimeContext } from './guardTypes';
-import { RealtimeMonitorController } from './realtimeMonitorController';
 
 export class LocaleSyncController {
   constructor(
     private readonly ctx: GuardRuntimeContext,
-    private readonly claude: ClaudeGuardController,
-    private readonly monitor: RealtimeMonitorController
+    private readonly claude: ClaudeGuardController
   ) {}
 
   private async runLocaleChange(
@@ -44,100 +39,74 @@ export class LocaleSyncController {
     return { ...result, state: this.ctx.getSnapshot() };
   }
 
-  public resolveLocaleSyncTarget(
-    targetSource: 'monitor' | 'claude' = 'monitor'
-  ): { ok: true; targetCode: string; claudeCode: string | null } | { ok: false; message: string } {
-    const cfg = this.ctx.configStore.get();
+  public resolveLocaleSyncTarget():
+    | { ok: true; targetCode: string; claudeCode: string }
+    | { ok: false; message: string } {
     const claudeCode = this.claude.getVerifiedProbeCountryCode();
-    const lastProbe = this.monitor.getLastProbe();
-    const monitorProbeCode =
-      lastProbe && isValidIsoCountryCode(lastProbe.countryCode)
-        ? lastProbe.countryCode.toUpperCase()
-        : null;
-    const defCode =
-      cfg.defaultCountryCode && isValidIsoCountryCode(cfg.defaultCountryCode)
-        ? cfg.defaultCountryCode.toUpperCase()
-        : null;
-
-    const targetCode =
-      targetSource === 'claude' ? claudeCode : defCode || monitorProbeCode || claudeCode;
-
     const claudeProbe = this.claude.getNodeProbe();
-    if (!targetCode) {
-      const claudeVerifyError =
-        targetSource === 'claude' && claudeProbe
-          ? getTargetServiceVerificationError(claudeProbe, 'claude')
-          : null;
+
+    if (!claudeCode) {
+      const claudeVerifyError = claudeProbe
+        ? getTargetServiceVerificationError(claudeProbe, 'claude')
+        : null;
       return {
         ok: false,
-        message:
-          targetSource === 'claude'
-            ? claudeVerifyError
-              ? `Claude 节点地区校验未通过，无法同步系统时区与区域：${claudeVerifyError}`
-              : '请先在 Claude 专栏选择 Clash 节点并等待检测出有效出口地区'
-            : '请先等待检测出有效出口地区，或先设置默认保护地区',
+        message: claudeVerifyError
+          ? `Claude 节点地区校验未通过，无法同步系统时区与区域：${claudeVerifyError}`
+          : '请先在【Claude 守护】选择代理节点并等待检测出有效出口地区',
       };
     }
 
-    if (!hasOfflineTimeZoneMapping(targetCode)) {
+    if (!hasOfflineTimeZoneMapping(claudeCode)) {
       return {
         ok: false,
-        message: `尚未收录国家 ${targetCode} 的 Windows 时区映射，无法安全同步`,
+        message: `尚未收录国家 ${claudeCode} 的 Windows 时区映射，无法安全同步`,
       };
     }
 
-    return { ok: true, targetCode, claudeCode };
+    return { ok: true, targetCode: claudeCode, claudeCode };
   }
 
-  private async stopProcessesBeforeLocaleChange(
+  private async stopClaudeBeforeLocaleChangeIfRequired(
     targetCode: string,
-    targetTimeZone: string
+    targetTimeZone: string,
+    reason: string
   ): Promise<ProcessKillReport> {
-    const cfg = this.ctx.configStore.get();
     const stopClaude = this.claude.shouldStopBeforeLocaleChange(targetCode, targetTimeZone);
-    const stopProtected =
-      cfg.killProcessesEnabled &&
-      cfg.killOnLocaleMismatch &&
-      !isWindowsLocaleMatchingCountry(
-        targetTimeZone,
-        targetCode,
-        this.monitor.getEffectiveTargetCountryCode()
-      );
-    const patterns = [
-      ...new Set([
-        ...(stopClaude ? CLAUDE_DESKTOP_PROCESS_PATTERNS : []),
-        ...(stopProtected ? cfg.protectedProcessPatterns : []),
-      ]),
-    ];
-    if (stopClaude) this.claude.clearVerificationRecovery();
-    const report = await this.ctx.killQueue.executeSafely(patterns);
-    await assertProcessesStopped(patterns, report);
-    if (stopClaude) this.claude.unsetAuthLock();
+    if (!stopClaude) {
+      return {
+        killedSummary: [],
+        killedCount: 0,
+        failedSummary: [],
+        failedPids: [],
+        accessDenied: false,
+      };
+    }
+    this.claude.clearVerificationRecovery();
+    const report = await this.claude.terminateAllClaudeSessions(reason);
+    await this.claude.assertAllClaudeSessionsStopped(report);
+    this.claude.unsetAuthLock();
     if (report.killedCount > 0) {
       this.ctx.logs.add(
         'info',
-        `修改系统时区与区域前已终止关联进程：${report.killedSummary.join(', ')}`
+        `修改系统时区与区域前已关闭 Claude 会话：${report.killedSummary.join(', ')}`
       );
     }
     return report;
   }
 
   /**
-   * 根据目标通道（Claude 专栏选定节点 或 实时监控通道/默认保护地区）一键同步 Windows 时区与区域
+   * 根据 Claude 选定节点的已校验出口国家一键同步 Windows 时区与区域
    */
-  public async syncSystemLocaleToDefault(
-    targetSource: 'monitor' | 'claude' = 'monitor'
-  ): Promise<LocaleSyncResult> {
+  public async syncSystemLocaleToClaude(): Promise<LocaleSyncResult> {
     return this.ctx.runApplicationChange(() =>
-      this.runLocaleChange(() => this.syncSystemLocaleInternal(targetSource))
+      this.runLocaleChange(() => this.syncSystemLocaleInternal())
     );
   }
 
-  private async syncSystemLocaleInternal(
-    targetSource: 'monitor' | 'claude'
-  ): Promise<Omit<LocaleSyncResult, 'state'>> {
+  private async syncSystemLocaleInternal(): Promise<Omit<LocaleSyncResult, 'state'>> {
     const cfg = this.ctx.configStore.get();
-    const resolvedTarget = this.resolveLocaleSyncTarget(targetSource);
+    const resolvedTarget = this.resolveLocaleSyncTarget();
     if (!resolvedTarget.ok) {
       return {
         ok: false,
@@ -145,59 +114,31 @@ export class LocaleSyncController {
         killedProcesses: [],
       };
     }
-    const { targetCode, claudeCode } = resolvedTarget;
+    const { targetCode } = resolvedTarget;
     const killedProcesses: string[] = [];
 
     let exactIanaTz: string | null = null;
     const needsCityTzLookup =
       isMultiTimeZoneCountry(targetCode) || !hasOfflineTimeZoneMapping(targetCode);
     const claudeProbe = this.claude.getNodeProbe();
-    const lastProbe = this.monitor.getLastProbe();
 
-    if (needsCityTzLookup) {
-      if (targetSource === 'claude' && claudeProbe && claudeCode === targetCode) {
-        const claudeProxyUrl = `http://127.0.0.1:${cfg.dedicatedProxyPort}`;
-        const claudeLookupIp =
-          claudeProbe.claudeTraceIp && !claudeProbe.claudeTraceIp.includes(':')
-            ? claudeProbe.claudeTraceIp
-            : claudeProbe.ip;
-        exactIanaTz = await queryExactExitIanaTimeZone(
-          claudeProxyUrl,
-          targetCode,
-          claudeLookupIp
-        );
-      } else if (lastProbe && lastProbe.countryCode.toUpperCase() === targetCode) {
-        const ch = await this.monitor.resolveProxyChannel();
-        const freshProbe = this.monitor.getLastProbe();
-        if (
-          !ch.errorHint &&
-          freshProbe &&
-          freshProbe.countryCode.toUpperCase() === targetCode
-        ) {
-          exactIanaTz = await queryExactExitIanaTimeZone(
-            ch.proxyUrl,
-            targetCode,
-            freshProbe.ip
-          );
-        }
-      } else if (claudeProbe && claudeCode === targetCode) {
-        const claudeProxyUrl = `http://127.0.0.1:${cfg.dedicatedProxyPort}`;
-        const claudeLookupIp =
-          claudeProbe.claudeTraceIp && !claudeProbe.claudeTraceIp.includes(':')
-            ? claudeProbe.claudeTraceIp
-            : claudeProbe.ip;
-        exactIanaTz = await queryExactExitIanaTimeZone(
-          claudeProxyUrl,
-          targetCode,
-          claudeLookupIp
-        );
-      }
+    if (needsCityTzLookup && claudeProbe) {
+      const claudeProxyUrl = `http://127.0.0.1:${cfg.dedicatedProxyPort}`;
+      const claudeLookupIp =
+        claudeProbe.claudeTraceIp && !claudeProbe.claudeTraceIp.includes(':')
+          ? claudeProbe.claudeTraceIp
+          : claudeProbe.ip;
+      exactIanaTz = await queryExactExitIanaTimeZone(
+        claudeProxyUrl,
+        targetCode,
+        claudeLookupIp
+      );
     }
 
     const resolved = resolveWindowsTimeZoneForCountry(targetCode, exactIanaTz);
     let currentLocale: WindowsLocaleState;
     try {
-      currentLocale = await readWindowsLocaleState();
+      currentLocale = await readWindowsLocaleState(this.ctx.getLocaleReadOptions());
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       this.ctx.setWinLocale(
@@ -215,9 +156,10 @@ export class LocaleSyncController {
       currentLocale.regionCode !== targetCode ||
       currentLocale.timeZoneId !== resolved.windowsTimeZoneId
     ) {
-      const report = await this.stopProcessesBeforeLocaleChange(
+      const report = await this.stopClaudeBeforeLocaleChangeIfRequired(
         targetCode,
-        resolved.windowsTimeZoneId
+        resolved.windowsTimeZoneId,
+        `同步系统时区与区域至 ${getCountryNameZh(targetCode)}`
       );
       killedProcesses.push(...report.killedSummary);
     }
@@ -239,9 +181,6 @@ export class LocaleSyncController {
       };
     }
 
-    this.monitor.resetGuardFailSignature();
-    this.monitor.evaluateStatusOnly('完成一键同步系统时区与区域');
-
     const detailNote =
       resolved.fromExactIp && exactIanaTz ? `（精确匹配城市时区 ${exactIanaTz}）` : '';
     const okMsg = `已同步 Windows 区域为 [${applyRes.updated.regionName}]，时区为 [${applyRes.updated.timeZoneDisplayName}]${detailNote}`;
@@ -256,7 +195,7 @@ export class LocaleSyncController {
 
   /**
    * 还原回默认中国时区与区域（UTC+08:00 北京时间 + 区域“中国”）
-   * 若与当前 Claude 节点出口或实时监控地区不一致，严格执行“先强杀 Claude 及受保护进程并确认全部退出后，才允许切换回中国时区”
+   * 若当前 Claude 正在运行或节点地区非中国，严格执行“先终止全部 Claude 桌面与 CLI 会话并确认退出后，才切换回中国时区”
    */
   public async restoreDefaultChinaLocale(): Promise<LocaleSyncResult> {
     return this.ctx.runApplicationChange(() =>
@@ -265,54 +204,18 @@ export class LocaleSyncController {
   }
 
   private async restoreDefaultChinaLocaleInternal(): Promise<Omit<LocaleSyncResult, 'state'>> {
-    const cfg = this.ctx.configStore.get();
     const killedProcesses: string[] = [];
-
     const claudeProbe = this.claude.getNodeProbe();
-    const lastProbe = this.monitor.getLastProbe();
-
     const claudeCountry =
-      claudeProbe?.countryCode && claudeProbe.countryCode !== 'UNKNOWN'
+      claudeProbe?.countryCode && isValidIsoCountryCode(claudeProbe.countryCode)
         ? claudeProbe.countryCode.toUpperCase()
         : null;
-    const ipCountry =
-      lastProbe?.countryCode && lastProbe.countryCode !== 'UNKNOWN'
-        ? lastProbe.countryCode.toUpperCase()
-        : null;
-    const defCountry = cfg.defaultCountryCode ? cfg.defaultCountryCode.toUpperCase() : null;
-
-    const wasClaudeRunning = this.claude.running;
-    const claudeNeedsKill =
-      wasClaudeRunning ||
-      (claudeCountry !== null && claudeCountry !== DEFAULT_CHINA_REGION_CODE);
-    const guardNeedsKill =
-      cfg.killProcessesEnabled &&
-      cfg.protectedProcessPatterns.length > 0 &&
-      ((ipCountry !== null && ipCountry !== DEFAULT_CHINA_REGION_CODE) ||
-        (defCountry !== null && defCountry !== DEFAULT_CHINA_REGION_CODE));
 
     const emitRestoreLocaleAlert = (triggerReason: string, killError?: string) => {
-      const involvesClaude =
-        wasClaudeRunning ||
-        !guardNeedsKill ||
-        killedProcesses.some((s) => /claude|cowork/i.test(s));
-      const alertSource: 'claude' | 'monitor' =
-        claudeNeedsKill && involvesClaude ? 'claude' : 'monitor';
-      const expectedCode =
-        alertSource === 'claude'
-          ? claudeCountry || ipCountry || defCountry || DEFAULT_CHINA_REGION_CODE
-          : ipCountry || defCountry || claudeCountry || DEFAULT_CHINA_REGION_CODE;
-      const expectedName =
-        (alertSource === 'claude' && claudeCountry
-          ? claudeProbe?.countryName
-          : ipCountry
-          ? lastProbe?.countryName
-          : defCountry
-          ? cfg.defaultCountryName
-          : null) || getCountryNameZh(expectedCode);
-
+      const expectedCode = claudeCountry || DEFAULT_CHINA_REGION_CODE;
+      const expectedName = claudeProbe?.countryName || getCountryNameZh(expectedCode);
       this.ctx.emitGuardAlert({
-        source: alertSource,
+        source: 'claude',
         alertType: 'locale-mismatch',
         expectedCode,
         expectedName,
@@ -322,52 +225,35 @@ export class LocaleSyncController {
       });
     };
 
-    const combinedPatterns = Array.from(
-      new Set([
-        ...(claudeNeedsKill ? CLAUDE_DESKTOP_PROCESS_PATTERNS : []),
-        ...(guardNeedsKill ? cfg.protectedProcessPatterns : []),
-      ])
+    this.claude.bumpRoutingEpoch('还原默认中国时区');
+    this.claude.clearVerificationRecovery();
+    const killReport = await this.claude.terminateAllClaudeSessions(
+      '还原中国时区前安全关闭 Claude 会话'
     );
-
-    if (combinedPatterns.length > 0) {
-      this.claude.clearVerificationRecovery();
-
-      const killReport = await this.ctx.killQueue.executeSafely(combinedPatterns);
-      if (!this.claude.running) {
-        this.claude.unsetAuthLock();
-      }
-
-      if (killReport.killedCount > 0) {
-        killedProcesses.push(...killReport.killedSummary);
-        this.ctx.logs.add(
-          'danger',
-          `还原中国时区前检测到代理地区非中国，已先行强杀进程：${killReport.killedSummary.join(', ')}`
-        );
-      }
-
-      if (killReport.failedPids.length > 0) {
-        const abortMsg = `${
-          killReport.errorDetail || '部分受保护进程无法终止'
-        }，已中止还原中国时区以防暴露！`;
-        this.ctx.logs.add('danger', abortMsg);
-
-        emitRestoreLocaleAlert(
-          '还原中国时区被安全拦截（受保护进程未能终止）',
-          killReport.errorDetail
-        );
-
-        return {
-          ok: false,
-          message: abortMsg,
-          killedProcesses,
-        };
-      }
-
-      await assertProcessesStopped(combinedPatterns, killReport);
-      if (claudeNeedsKill) {
-        this.claude.unsetAuthLock();
-      }
+    if (!this.claude.running && killReport.failedPids.length === 0) {
+      this.claude.unsetAuthLock();
     }
+    if (killReport.killedCount > 0) {
+      killedProcesses.push(...killReport.killedSummary);
+      this.ctx.logs.add(
+        'danger',
+        `还原中国时区前已先行关闭 Claude 会话：${killReport.killedSummary.join(', ')}`
+      );
+    }
+    if (killReport.failedPids.length > 0) {
+      const abortMsg = `${
+        killReport.errorDetail || '部分 Claude 会话无法终止'
+      }，已中止还原中国时区以防暴露！`;
+      this.ctx.logs.add('danger', abortMsg);
+      emitRestoreLocaleAlert('还原中国时区被安全拦截（Claude 会话未能终止）', killReport.errorDetail);
+      return {
+        ok: false,
+        message: abortMsg,
+        killedProcesses,
+      };
+    }
+    await this.claude.assertAllClaudeSessionsStopped(killReport);
+    this.claude.unsetAuthLock();
 
     const applyRes = await applyWindowsTimeZoneAndRegion(
       DEFAULT_CHINA_TIMEZONE_ID,
@@ -387,30 +273,10 @@ export class LocaleSyncController {
       };
     }
 
-    // 若本次还原已先行强杀进程，预先对齐实时监控的 4 段式告警签名，防止 evaluateStatusOnly 异步触发普通时区不一致弹窗覆盖强杀结果
-    const latestProbeAfterApply = this.monitor.getLastProbe();
-    if (
-      killedProcesses.length > 0 &&
-      cfg.monitorAlertEnabled &&
-      latestProbeAfterApply &&
-      isValidIsoCountryCode(latestProbeAfterApply.countryCode)
-    ) {
-      const probeCode = latestProbeAfterApply.countryCode.toUpperCase();
-      this.monitor.setLastAlertSignature(
-        `locale-mismatch:${probeCode}:${applyRes.updated.regionCode}:${applyRes.updated.timeZoneId}`
-      );
-    }
-
-    this.monitor.evaluateStatusOnly('还原默认中国时区');
-
     const killedSuffix =
-      killedProcesses.length > 0 ? `（已先行终止：${killedProcesses.join(', ')}）` : '';
+      killedProcesses.length > 0 ? `（已先行关闭：${killedProcesses.join(', ')}）` : '';
     const okMsg = `已还原为默认时区 [${applyRes.updated.timeZoneDisplayName}] · 区域 [${applyRes.updated.regionName}]${killedSuffix}`;
     this.ctx.logs.add('info', okMsg);
-
-    if (killedProcesses.length > 0) {
-      emitRestoreLocaleAlert('手动还原中国时区（与代理地区不一致，已先行强杀进程）');
-    }
 
     return {
       ok: true,

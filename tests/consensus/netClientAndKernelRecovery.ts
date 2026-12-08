@@ -373,7 +373,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
     selectedClashProfileUid: null,
     selectedClashProfileName: null,
     claudeExclusiveGuard: false,
-    killProcessesEnabled: false,
   });
   const localEngine = new ProbeEngine(
     localStore,
@@ -441,7 +440,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
       selectedClashProfileName: '本地测试订阅',
       dedicatedProxyPort: zeroPort,
       claudeExclusiveGuard: false,
-      killProcessesEnabled: false,
     });
     const zeroResult = await localEngine.probeClaudeNodeNow(
       '全重合零源节点 Fail-Closed 校验',
@@ -487,7 +485,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
         selectedClashProfileName: '本地测试订阅',
         dedicatedProxyPort: directPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const hijackedSnap = await localEngine.probeClaudeNodeNow(
         '端口被外部进程占用时运行期判定',
@@ -570,7 +567,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
         selectedClashProfileName: '本地测试订阅',
         dedicatedProxyPort: directPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const readyBeforeDual = readyEvents;
       const dualSnap = await localEngine.probeClaudeNodeNow(
@@ -742,7 +738,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
         selectedClashProfileName: '本地测试订阅',
         dedicatedProxyPort: directPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const timeoutSnap = await localEngine.probeClaudeNodeNow(
         '控制接口临时超时保留运行会话',
@@ -1054,7 +1049,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
         selectedClashProfileName: '本地测试订阅',
         dedicatedProxyPort: stopGuardPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const stopGuardEngine = new ProbeEngine(
         stopGuardStore,
@@ -1106,7 +1100,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
         selectedClashProfileName: '本地测试订阅',
         dedicatedProxyPort: directPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const cancelRecoveryEngine = new ProbeEngine(
         cancelRecoveryStore,
@@ -1229,7 +1222,6 @@ export async function verifyLocalNetClientAndKernelRecovery(
         antigravityClashProfileName: 'AG测试订阅',
         antigravityDedicatedPort: agTestPort,
         claudeExclusiveGuard: false,
-        killProcessesEnabled: false,
       });
       const agStopEngine = new ProbeEngine(
         agStopStore,

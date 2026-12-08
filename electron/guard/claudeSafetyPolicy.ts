@@ -39,6 +39,9 @@ export interface ClaudePolicySnapshotInput {
   installType: ClaudeRuntimeState['installType'];
   running: boolean;
   processCount: number;
+  desktopRunning?: boolean;
+  desktopProcessCount?: number;
+  cliSessionCount?: number;
   authorizedSession: boolean;
   sessionInitialIp: string | null;
   externalBaselinePending: boolean;
@@ -406,42 +409,55 @@ export function buildClaudeRuntimeStateSnapshot(
       winTimeZoneMatched
   );
 
-  let launchBlockReason: string | null = null;
-  if (!detectedExe) {
-    launchBlockReason = '未检测到客户端路径，请手动指定 Claude.exe';
-  } else if (!cfg.selectedClashNode) {
-    launchBlockReason = '请先选择代理节点';
+  let guardBlockReason: string | null = null;
+  if (!cfg.selectedClashNode) {
+    guardBlockReason = '请先选择代理节点';
   } else if (kernel.phase !== 'ready') {
-    launchBlockReason = kernel.error || '私有代理内核未就绪';
+    guardBlockReason = kernel.error || '私有代理内核未就绪';
   } else if (kernel.verificationError) {
-    launchBlockReason = kernel.verificationError;
+    guardBlockReason = kernel.verificationError;
   } else if (isProbing && !nodeProbe && !nodeProbeError) {
-    launchBlockReason = '正在校验节点出口与地区...';
+    guardBlockReason = '正在校验节点出口与地区...';
   } else if (nodeProbeError || !proxyCountryCode) {
-    launchBlockReason = `出口探测异常：${
+    guardBlockReason = `出口探测异常：${
       nodeProbeError || nodeProbe?.claudeTraceError || '未获取到有效国家'
     }`;
   } else if (verificationError) {
-    launchBlockReason = `地区校验未通过：${verificationError}`;
+    guardBlockReason = `地区校验未通过：${verificationError}`;
   } else if (unexpectedIpv6Exit) {
-    launchBlockReason = `已开启强制仅走 IPv4 出站，但远端节点访问 Claude 仍返回 IPv6 (${normalizedClaudeTraceIp})，请更换节点或关闭该开关`;
+    guardBlockReason = `已开启强制仅走 IPv4 出站，但远端节点访问 Claude 仍返回 IPv6 (${normalizedClaudeTraceIp})，请更换节点或关闭该开关`;
   } else if (!winLocaleReadable) {
-    launchBlockReason = `无法读取系统时区或区域：${
+    guardBlockReason = `无法读取系统时区或区域：${
       winLocale.readError || '请稍后重试或检查系统区域设置'
     }`;
   } else if (!winRegionMatched) {
-    launchBlockReason = `系统区域（${winLocale.regionName}）与节点地区（${proxyCountryName}）不一致`;
+    guardBlockReason = `系统区域（${winLocale.regionName}）与节点地区（${proxyCountryName}）不一致`;
   } else if (!winTimeZoneMatched) {
-    launchBlockReason = `系统时区与节点地区（${proxyCountryName}）不一致`;
+    guardBlockReason = `系统时区与节点地区（${proxyCountryName}）不一致`;
   }
+
+  const envReady = guardBlockReason === null;
+  const launchBlockReason = !detectedExe
+    ? '未检测到桌面客户端路径，如需启动桌面版请手动指定 Claude.exe'
+    : guardBlockReason;
+
+  const cliSessionCount = input.cliSessionCount ?? 0;
+  const desktopRunning = input.desktopRunning ?? (cliSessionCount === 0 ? running : false);
+  const desktopProcessCount =
+    input.desktopProcessCount ?? Math.max(0, processCount - cliSessionCount);
 
   return {
     detectedExePath: detectedExe,
     installType,
     running,
     processCount,
+    desktopRunning,
+    desktopProcessCount,
+    cliSessionCount,
     authorizedSession,
-    canLaunch: launchBlockReason === null,
+    envReady,
+    guardBlockReason,
+    canLaunch: envReady && Boolean(detectedExe),
     launchBlockReason,
     threeWayMatched,
     proxyCountryCode,

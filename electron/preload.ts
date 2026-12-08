@@ -25,15 +25,12 @@ ipcRenderer.on(
 
 const api: GuardBridgeAPI = {
   getState: () => ipcRenderer.invoke('guard:get-state'),
-  checkNow: (reason?: string) => ipcRenderer.invoke('guard:check-now', reason),
-  setDefaultCurrent: () => ipcRenderer.invoke('guard:set-default-current'),
-  setDefaultRegion: (code: string | null) => ipcRenderer.invoke('guard:set-default-region', code),
   updateConfig: (partial: Partial<AppConfig>, options?: { confirmTerminateClaude?: boolean }) =>
     ipcRenderer.invoke('guard:update-config', partial, options),
   clearLogs: () => ipcRenderer.invoke('guard:clear-logs'),
-  syncSystemLocaleToDefault: (targetSource?: 'monitor' | 'claude') =>
-    ipcRenderer.invoke('guard:sync-locale', targetSource),
+  syncSystemLocaleToClaude: () => ipcRenderer.invoke('guard:sync-locale'),
   restoreDefaultChinaLocale: () => ipcRenderer.invoke('guard:restore-locale'),
+  refreshCliState: () => ipcRenderer.invoke('guard:refresh-cli-state'),
 
   selectClashNode: (nodeName: string | null, profileUid?: string | null) =>
     ipcRenderer.invoke('guard:select-clash-node', nodeName, profileUid),
@@ -61,7 +58,6 @@ const api: GuardBridgeAPI = {
   closeMain: () => ipcRenderer.send('window:close-main'),
   openMainFromAlert: () => ipcRenderer.send('window:open-main-from-alert'),
   dismissAlert: () => ipcRenderer.send('window:dismiss-alert'),
-  acceptCurrentAsDefaultFromAlert: () => ipcRenderer.invoke('guard:accept-current-from-alert'),
   getAlertData: () => ipcRenderer.invoke('guard:get-alert-data'),
 
   onStateChanged: (cb: (state: AppStateSnapshot) => void) => {

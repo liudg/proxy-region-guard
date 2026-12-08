@@ -155,18 +155,10 @@ if (tryRelaunchAsWindowsAdmin()) {
             updaterService?.notifyNetworkReady(Date.now());
           }
           wasClashProxyChannelReady = isClashProxyChannelReady;
-
-          if (state.status !== 'error' && state.lastProbe) {
-            updaterService?.notifyNetworkReady(state.lastProbe.checkedAt);
-          }
         });
 
         coordinator.on('trigger-alert', (payload: AlertPayload) => {
           alertWindows.showAlertPopup(payload);
-        });
-
-        coordinator.on('alert-recovered', (payload: AlertPayload) => {
-          alertWindows.notifyAlertRecovered(payload);
         });
 
         registerGuardIpcHandlers({

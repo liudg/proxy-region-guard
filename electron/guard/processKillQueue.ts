@@ -20,10 +20,16 @@ export class ProcessKillQueue {
   }
 
   public executeSafely(patterns: string[]): Promise<ProcessKillReport> {
+    return this.executeCustomSafely(() => terminateProtectedProcesses(patterns));
+  }
+
+  public executeCustomSafely(
+    operation: () => Promise<ProcessKillReport>
+  ): Promise<ProcessKillReport> {
     const run = async (): Promise<ProcessKillReport> => {
       this.activeCount++;
       try {
-        const report = await terminateProtectedProcesses(patterns);
+        const report = await operation();
         if (this.onAfterKill) {
           await this.onAfterKill();
         }

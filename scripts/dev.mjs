@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { createServer } from 'vite';
 import { getElectronEsbuildOptions, syncBundledMmdb } from './build-electron.mjs';
+import { compileGuardCliShim } from './compile-cli-shim.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -24,6 +25,7 @@ async function startDev() {
   console.log(`[Dev] Vite renderer ready at ${devUrl}`);
 
   syncBundledMmdb();
+  compileGuardCliShim(path.join(rootDir, 'dist-electron'));
   const esbuildCtx = await esbuild.context(getElectronEsbuildOptions());
   await esbuildCtx.watch();
 
