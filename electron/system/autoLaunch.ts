@@ -42,8 +42,16 @@ export function buildScheduledTaskXml(target: LaunchTarget, userPrincipalOverrid
   ].join('\r\n');
 }
 
+function decodeTaskXml(rawBuf: Buffer): string {
+  if (rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe) return rawBuf.subarray(2).toString('utf16le');
+  if (rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf) return rawBuf.subarray(3).toString('utf8');
+  let nulCount = 0;
+  for (let i = 1; i < Math.min(rawBuf.length, 64); i += 2) if (rawBuf[i] === 0) nulCount++;
+  return nulCount > 8 ? rawBuf.toString('utf16le') : rawBuf.toString('utf8');
+}
+
 function parseTaskXmlSummary(rawBuf: Buffer): { state: 'enabled' | 'disabled'; matchesTarget: (t: LaunchTarget) => boolean } {
-  const xml = rawBuf.toString('latin1').replace(/\0/g, '');
+  const xml = decodeTaskXml(rawBuf);
   if (/<Settings>[\s\S]*?<Enabled>\s*false\s*<\/Enabled>[\s\S]*?<\/Settings>/i.test(xml)) return { state: 'disabled', matchesTarget: () => false };
   return {
     state: 'enabled',

@@ -203,6 +203,7 @@ export function buildWindowsUpdatePowerShellScript(): string {
     '  }',
     '}',
     'Write-UpdateEvent "complete" "更新完成 $fromVer -> $toVer"; Cleanup-ExtractArtifact; Cleanup-ReadyFile',
+    'if ($mode -eq "full-zip" -and $script:relaunchExe -and (-not [string]::Equals((Resolve-CanonicalFile $script:relaunchExe), (Resolve-CanonicalFile $exePath), [StringComparison]::OrdinalIgnoreCase)) -and (Test-Path -LiteralPath $exePath)) { Remove-Item -LiteralPath $exePath -Force -ErrorAction SilentlyContinue }',
     'foreach ($bak in @($asarBak, $mmdbBak, $exeBak)) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }',
     'if ($stageDir -and (Test-Path -LiteralPath $stageDir)) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }',
     'exit 0',

@@ -520,12 +520,12 @@ namespace ProxyRegionGuard.CliShim {
         // ==================== CLI Shim Core ====================
 
         private static void WriteGuardError(string message) {
-            try { Console.Error.WriteLine("[代理地区卫士] " + message); Console.Error.Flush(); } catch { }
+            try { Console.Error.WriteLine("[AI 专线] " + message); Console.Error.Flush(); } catch { }
         }
         private static void WriteGuardErrorBounded(string message, int timeoutMs) {
             try {
                 ManualResetEventSlim done = new ManualResetEventSlim(false);
-                Thread t = new Thread(delegate() { try { Console.Error.WriteLine(); Console.Error.WriteLine("[代理地区卫士] " + message); Console.Error.Flush(); } catch { } finally { done.Set(); } });
+                Thread t = new Thread(delegate() { try { Console.Error.WriteLine(); Console.Error.WriteLine("[AI 专线] " + message); Console.Error.Flush(); } catch { } finally { done.Set(); } });
                 t.IsBackground = true; t.Start(); done.Wait(timeoutMs);
             } catch { }
         }
@@ -925,7 +925,7 @@ namespace ProxyRegionGuard.CliShim {
             string policyPath = Path.Combine(shimsDir, cmdName + ".policy.json");
             if (File.Exists(policyPath)) { try { policy = DeserializeJson<ShimPolicyFile>(File.ReadAllText(policyPath, Encoding.UTF8)); } catch { } }
             if (!forceClaudeStrict && (policy == null || policy.Schema != 1)) {
-                WriteGuardError("命令 \"" + cmdName + "\" 的代理策略元数据缺失或已损坏，请打开代理地区卫士重新同步 CLI 接管配置。");
+                WriteGuardError("命令 \"" + cmdName + "\" 的代理策略元数据缺失或已损坏，请打开 AI 专线重新同步 CLI 接管配置。");
                 return 126;
             }
 
@@ -1003,7 +1003,7 @@ namespace ProxyRegionGuard.CliShim {
                             }) { IsBackground = true };
                             readThread.Start();
 
-                            if (!readDone.Wait(22000)) { WriteGuardError("等待代理地区卫士完成启动前安全校验超时，已阻断启动。"); return 126; }
+                            if (!readDone.Wait(22000)) { WriteGuardError("等待 AI 专线完成启动前安全校验超时，已阻断启动。"); return 126; }
                             if (readErr != null || String.IsNullOrEmpty(respLine)) { pipe.Dispose(); pipe = null; }
                             else lease = DeserializeJson<PipeMessage>(respLine);
                         } catch { if (pipe != null) { try { pipe.Dispose(); } catch { } pipe = null; } }
@@ -1011,9 +1011,9 @@ namespace ProxyRegionGuard.CliShim {
                 }
 
                 if (lease == null) {
-                    if (isStrict) { WriteGuardError("代理地区卫士未运行，已阻断 " + cmdName + " 启动以防流量泄露。请先启动代理地区卫士并完成节点三重校验。"); return 126; }
+                    if (isStrict) { WriteGuardError("AI 专线未运行，已阻断 " + cmdName + " 启动以防流量泄露。请先启动 AI 专线并完成节点三重校验。"); return 126; }
                     lease = TryFallbackDedicatedOffline(userDataDir, policy);
-                    if (lease == null) { WriteGuardError("专属代理通道尚未就绪，请先打开代理地区卫士并为专属代理选择节点。"); return 126; }
+                    if (lease == null) { WriteGuardError("专属代理通道尚未就绪，请先打开 AI 专线并为专属代理选择节点。"); return 126; }
                 }
                 if (!lease.Ok) { WriteGuardError(String.IsNullOrEmpty(lease.Error) ? ("启动 " + cmdName + " 被安全策略拦截") : lease.Error); return 126; }
 

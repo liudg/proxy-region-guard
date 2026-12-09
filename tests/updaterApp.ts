@@ -17,7 +17,7 @@ app.whenReady().then(async () => {
     detached: true, stdio: 'ignore', windowsHide: true,
   });
   child.unref();
-  fs.writeFileSync(path.join(root, `process-${process.pid}.json`), JSON.stringify({ pid: process.pid, child: child.pid, updated, rolledBack }));
+  fs.writeFileSync(path.join(root, `process-${process.pid}.json`), JSON.stringify({ pid: process.pid, child: child.pid, updated, rolledBack, exeName: path.basename(process.execPath) }));
   if (rolledBack) {
     fs.writeFileSync(path.join(root, 'rollback-reason.txt'), readUpdateFailureReason(process.argv));
     app.exit(0);

@@ -174,7 +174,7 @@ export class PrivateKernel extends EventEmitter {
   }
 
   public terminateOwnedKernelOnExitSync(): void {
-    this.trafficQuarantinedReason = '代理地区卫士已退出';
+    this.trafficQuarantinedReason = 'AI 专线已退出';
     this.resetProbePool();
     this.closeIpv4Bridge();
     const lease = this.lease;

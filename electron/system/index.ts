@@ -5,3 +5,4 @@ export * from './geoipService';
 export * from './processGuard';
 export * from './winSystemLocale';
 export * from './appControllers';
+export * from './legacyBrandMigration';

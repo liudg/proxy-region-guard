@@ -76,7 +76,7 @@ export async function executeAuthorizedClaudeLaunch(host: ClaudeSessionSuperviso
     if (log) { host.ctx.logs.add('danger', message); host.ctx.emitState(); }
     return { ok: false, message, state: host.ctx.getSnapshot() };
   };
-  if (host.ctx.isStopped() || host.ctx.isPreparingForUpdate()) return fail('代理地区卫士正在准备更新或停机，已阻断启动');
+  if (host.ctx.isStopped() || host.ctx.isPreparingForUpdate()) return fail('AI 专线正在准备更新或停机，已阻断启动');
   const epochAtStart = host.getRoutingEpoch(), cfg = host.ctx.configStore.get();
   const install = await detectClaudeInstallation(cfg.claudeExePath);
   host.detectedExe = install.exePath;
@@ -256,7 +256,7 @@ export async function runClaudeExclusiveWatchTick(host: ClaudeSessionSupervisorH
       if (!host.running && report.failedPids.length === 0) host.unsetAuthLock();
       const reason = hasUnauthorizedCli && !hasUnauthorizedDesktop
         ? '拦截到绕过卫士垫片直接裸奔启动的 Claude CLI！请开启并经由卫士受管通道运行'
-        : '拦截到未通过代理地区卫士校验直接启动的 Claude！已阻止裸奔防泄露';
+        : '拦截到未通过 AI 专线校验直接启动的 Claude！已阻止裸奔防泄露';
       const suppressDup = report.killedCount === 0 && report.failedPids.length > 0 && host.shouldSuppressFailedKillAlert('unauthorized-launch', report.failedPids);
       if (report.killedCount > 0) host.ctx.logs.add('danger', `${reason}，已立即终止：${report.killedSummary.join(', ')}`);
       else if (report.errorDetail && !suppressDup) host.ctx.logs.add('warn', `${reason}，但终止受阻：${report.errorDetail}`);
@@ -1054,7 +1054,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   public buildRuntimeState(): ClaudeRuntimeState { return buildClaudeRuntimeStateSnapshot(this.getPolicySnapshotInput()); }
 
   public prepareExitDisconnectSync(wasStarted: boolean): void {
-    this.bumpRoutingEpoch('代理地区卫士退出');
+    this.bumpRoutingEpoch('AI 专线退出');
     const shouldKill = wasStarted && (this.running || this.authorizedSession || this.unmanagedCliPids.length > 0 || this.ctx.configStore.get().claudeExclusiveGuard);
     this.exitKillPending = shouldKill;
     if (shouldKill) this.ctx.privateProxies.channels.claude.terminateOwnedKernelOnExitSync();
