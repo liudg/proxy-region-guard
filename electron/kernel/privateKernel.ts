@@ -11,7 +11,7 @@ import { extractSnapshotTransportHosts, isLocalPortListening, MihomoEndpoint, mi
 import { canonicalizeWinFsPathLower } from '../system';
 import {
   allocateFreeLoopbackPort, atomicWriteJsonSync, buildMihomoKernelConfig, errorText, getEffectiveMihomoPort,
-  getLocalPortOwnerPids, isKernelPidAlive, isLoopbackUdpPortBindable, KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES,
+  getLocalPortOwnerPids, isDualLoopbackPortBindable, isKernelPidAlive, KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES,
   PortOwnershipError, PortOwnershipLookupError, prepareKernelRevision, probeChannelForwarding, resolveKernelIpv4ViaDoh,
   SavedChannel, validateSavedChannel, verifyCore, verifyKernelProcessIdentity,
 } from './kernelConfig';
@@ -689,7 +689,7 @@ export class PrivateKernel extends EventEmitter {
     if (!mihomoPort) throw new Error('私有内核监听端口无效');
     const bridgeHolding = Boolean(saved.ipv4Only && this.ipv4Bridge?.isListening() && this.ipv4Bridge.getPort() === saved.port);
     if (!bridgeHolding && (await isLocalPortListening(saved.port))) throw new Error(`专属端口 ${saved.port} 已被其他进程占用`);
-    if (saved.ipv4Only && !preparedEndpoint && ((await isLocalPortListening(mihomoPort)) || !(await isLoopbackUdpPortBindable(mihomoPort)))) {
+    if (saved.ipv4Only && !preparedEndpoint && ((await isLocalPortListening(mihomoPort)) || !(await isDualLoopbackPortBindable(mihomoPort)))) {
       const nextInternal = await allocateFreeLoopbackPort(new Set([saved.port, mihomoPort]));
       saved = { ...saved, internalPort: nextInternal };
       this.saved = saved;

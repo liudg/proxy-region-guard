@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import * as dgram from 'node:dgram';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
@@ -56,8 +56,14 @@ export function isLoopbackUdpPortBindable(port: number): Promise<boolean> {
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      try { udp.close(); } catch { /* ignore */ }
-      resolve(ok);
+      if (!ok) {
+        try { udp.close(); } catch { /* ignore */ }
+        resolve(false);
+        return;
+      }
+      let resolved = false;
+      const done = () => { if (!resolved) { resolved = true; resolve(true); } };
+      try { udp.close(done); } catch { done(); }
     };
     udp.once('error', () => finish(false));
     try { udp.bind({ address: '127.0.0.1', port, exclusive: true }, () => finish(true)); }
@@ -65,30 +71,102 @@ export function isLoopbackUdpPortBindable(port: number): Promise<boolean> {
   });
 }
 
-export async function allocateFreeLoopbackPort(excludePorts: Set<number> = new Set()): Promise<number> {
-  const heldRejects: net.Server[] = [];
-  try {
-    for (let attempt = 0; attempt < 64; attempt++) {
-      const { srv, port } = await new Promise<{ srv: net.Server; port: number }>((resolve, reject) => {
-        const s = net.createServer();
-        s.unref();
-        s.once('error', reject);
-        s.listen(0, '127.0.0.1', () => {
-          const addr = s.address(), bound = addr && typeof addr !== 'string' ? addr.port : 0;
-          if (bound > 0) resolve({ srv: s, port: bound });
-          else s.close(() => reject(new Error('无法分配私有内核内部回环端口')));
-        });
-      });
-      if (!excludePorts.has(port) && (await isLoopbackUdpPortBindable(port))) {
-        await new Promise<void>((resolve) => srv.close(() => resolve()));
-        return port;
+function isLoopbackTcpPortBindable(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (!srv.listening) {
+        try { srv.close(); } catch { /* ignore */ }
+        resolve(false);
+        return;
       }
-      heldRejects.push(srv);
-    }
-    throw new Error('无法为私有内核分配同时支持 TCP 与 UDP 的可用回环端口');
-  } finally {
-    await Promise.all(heldRejects.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+      srv.close(() => resolve(ok));
+    };
+    srv.once('error', () => finish(false));
+    try { srv.listen({ host: '127.0.0.1', port, exclusive: true }, () => finish(true)); }
+    catch { finish(false); }
+  });
+}
+
+export function isDualLoopbackPortBindable(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (!srv.listening) {
+        try { srv.close(); } catch { /* ignore */ }
+        resolve(false);
+        return;
+      }
+      srv.close(() => resolve(ok));
+    };
+    srv.once('error', () => finish(false));
+    try {
+      srv.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+        void isLoopbackUdpPortBindable(port).then((udpOk) => finish(udpOk), () => finish(false));
+      });
+    } catch { finish(false); }
+  });
+}
+
+export async function allocateFreeLoopbackPort(excludePorts: Set<number> = new Set()): Promise<number> {
+  const tried = new Set<number>(excludePorts);
+
+  // 1. 优先在 Windows 默认动态端口段 (49152..65535) 之外随机采样，直接避开 WinNAT / Hyper-V 连续 100 端口保留块
+  for (let attempt = 0; attempt < 96; attempt++) {
+    const candidate = randomInt(20000, 49001);
+    if (tried.has(candidate)) continue;
+    tried.add(candidate);
+    if (await isDualLoopbackPortBindable(candidate)) return candidate;
   }
+
+  // 2. 全非特权端口段随机采样，跨过任意位置的大段连续保留区
+  for (let attempt = 0; attempt < 128; attempt++) {
+    const candidate = randomInt(10000, 65001);
+    if (tried.has(candidate)) continue;
+    tried.add(candidate);
+    if (await isDualLoopbackPortBindable(candidate)) return candidate;
+  }
+
+  // 3. 回退到系统 UDP 临时端口分配（由内核自动跳过 UDP 保留段）并核验 TCP 可绑定
+  const heldUdp: dgram.Socket[] = [];
+  try {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const bound = await new Promise<{ udp: dgram.Socket; port: number } | null>((resolve) => {
+        const u = dgram.createSocket({ type: 'udp4', reuseAddr: false });
+        u.unref();
+        u.once('error', () => { try { u.close(); } catch { /* ignore */ } resolve(null); });
+        try {
+          u.bind({ address: '127.0.0.1', port: 0, exclusive: true }, () => {
+            const addr = u.address(), p = typeof addr === 'object' ? addr.port : 0;
+            if (p > 0) resolve({ udp: u, port: p });
+            else { try { u.close(); } catch { /* ignore */ } resolve(null); }
+          });
+        } catch { try { u.close(); } catch { /* ignore */ } resolve(null); }
+      });
+      if (!bound) break;
+      const { udp, port } = bound;
+      if (!tried.has(port)) {
+        tried.add(port);
+        if (await isLoopbackTcpPortBindable(port)) {
+          await new Promise<void>((resolve) => { try { udp.close(() => resolve()); } catch { resolve(); } });
+          return port;
+        }
+      }
+      heldUdp.push(udp);
+    }
+  } finally {
+    await Promise.all(heldUdp.map((u) => new Promise<void>((resolve) => { try { u.close(() => resolve()); } catch { resolve(); } })));
+  }
+
+  throw new Error('无法为私有内核分配同时支持 TCP 与 UDP 的可用回环端口');
 }
 
 export async function verifyKernelProcessIdentity(directory: string, executable: string, lease: Pick<KernelLease, 'pid' | 'revision'>): Promise<void> {

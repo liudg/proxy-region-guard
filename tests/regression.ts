@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as yaml from 'js-yaml';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { ClashMonitor, MihomoEndpoint, mihomoRequest, NodeSnapshot } from '../electron/clash';
-import { allocateFreeLoopbackPort, isLoopbackUdpPortBindable, PrivateKernel, PrivateProxyService, verifyCore } from '../electron/kernel';
+import { allocateFreeLoopbackPort, isDualLoopbackPortBindable, isLoopbackUdpPortBindable, PrivateKernel, PrivateProxyService, verifyCore } from '../electron/kernel';
 import { requestTextViaProxy } from '../electron/net';
 import { ConfigStore } from '../electron/system';
 import { createStatusTrayIcon, createWindowAppIcon } from '../electron/ui';
@@ -82,12 +82,22 @@ async function run(): Promise<void> {
   const udpBlocker = dgram.createSocket({ type: 'udp4', reuseAddr: false });
   await new Promise<void>((res, rej) => { udpBlocker.once('error', rej); udpBlocker.bind({ address: '127.0.0.1', port: 0, exclusive: true }, () => res()); });
   const udpBlockedPort = (udpBlocker.address() as net.AddressInfo).port;
+  const tcpBlocker = net.createServer();
+  const tcpBlockedPort = await listen(tcpBlocker);
   try {
     assert.equal(await isLoopbackUdpPortBindable(udpBlockedPort), false, 'UDP 已被占用或受系统保留的端口必须判定为不可绑定');
-    const dualSafePort = await allocateFreeLoopbackPort(new Set([udpBlockedPort]));
-    assert.notEqual(dualSafePort, udpBlockedPort);
-    assert.equal(await isLoopbackUdpPortBindable(dualSafePort), true);
-  } finally { udpBlocker.close(); }
+    assert.equal(await isDualLoopbackPortBindable(udpBlockedPort), false);
+    assert.equal(await isDualLoopbackPortBindable(tcpBlockedPort), false);
+    // 模拟 WinNAT 在连续 256 个临时端口区间划出保留段时仍能跨段快速分配双协议可用端口
+    const contiguousBlock = new Set<number>([udpBlockedPort, tcpBlockedPort]);
+    for (let i = 0; i < 256; i++) contiguousBlock.add(Math.min(65535, tcpBlockedPort + i));
+    const dualSafePort = await allocateFreeLoopbackPort(contiguousBlock);
+    assert.equal(contiguousBlock.has(dualSafePort), false);
+    assert.equal(await isDualLoopbackPortBindable(dualSafePort), true);
+  } finally {
+    udpBlocker.close();
+    await closeServer(tcpBlocker);
+  }
   const [claudePort, agPort, refPort] = await Promise.all([freePort(), freePort(), freePort()]);
   assert.equal(new Set([claudePort, agPort, refPort]).size, 3);
   service = new PrivateProxyService(kernelRoot, core);
