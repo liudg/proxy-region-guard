@@ -128,7 +128,7 @@ export function stageMihomoCore(destDir: string, srcDir = path.resolve('resource
   try { fs.linkSync(srcExe, dstExe); } catch { fs.copyFileSync(srcExe, dstExe); }
 }
 
-export function stageElectronShellFast(rawFs: typeof fs, srcDir: string, destDir: string, cacheDir = path.join(root, '.electron-shell-cache')): void {
+export function stageElectronShellFast(rawFs: typeof fs, srcDir: string, destDir: string, cacheDir = path.join(root, '.electron-shell-cache'), exeName?: string): void {
   const walk = (from: string, to: string, useHardlink: boolean, inLocales = false) => {
     rawFs.mkdirSync(to, { recursive: true });
     for (const e of rawFs.readdirSync(from, { withFileTypes: true })) {
@@ -136,6 +136,7 @@ export function stageElectronShellFast(rawFs: typeof fs, srcDir: string, destDir
       if (inLocales && !KEEP_LOCALES.has(e.name)) continue;
       const s = path.join(from, e.name), d = path.join(to, e.name);
       if (e.isDirectory()) walk(s, d, useHardlink, e.name === 'locales');
+      else if (useHardlink && exeName && !inLocales && e.name.toLowerCase() === 'electron.exe') rawFs.copyFileSync(s, path.join(to, exeName));
       else if (useHardlink) { try { rawFs.linkSync(s, d); } catch { rawFs.copyFileSync(s, d); } }
       else rawFs.copyFileSync(s, d);
     }

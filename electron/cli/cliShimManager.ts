@@ -348,10 +348,9 @@ export class CliShimManager {
 
     try {
       const regKey = options.registrySubKeyOverride || 'Environment';
-      const cleanupSys = !options.registrySubKeyOverride && !process.env.GUARD_TEST_DATA;
       const skipBroadcast = options.skipBroadcastSettingChange ?? Boolean(options.registrySubKeyOverride);
       const regRes = process.platform === 'win32'
-        ? await callWin32Helper('regPathSync', { shimsDir, wantUser: wantInPath, regSubKey: regKey, cleanupSys, skipBroadcast }, { timeoutMs: 8000 })
+        ? await callWin32Helper('regPathSync', { shimsDir, wantUser: wantInPath, regSubKey: regKey, skipBroadcast }, { timeoutMs: 8000 })
         : { userRegistered: false, mergedExpandedPath: process.env.PATH || '' };
 
       this.userPathRegistered = Boolean(regRes.userRegistered);

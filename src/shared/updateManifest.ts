@@ -102,7 +102,7 @@ export function validateUpdateManifestStructure(raw: unknown, allowLocalhostForT
   if (!version) throw new Error('更新清单缺少合法的版本号 (version)');
   const electronVersion = normalizeSemverString(typeof obj.electronVersion === 'string' ? obj.electronVersion : '');
   if (!electronVersion) throw new Error('更新清单缺少合法的 Electron 基座版本 (electronVersion)');
-  const minNativeShellVersion = normalizeSemverString(typeof obj.minNativeShellVersion === 'string' ? obj.minNativeShellVersion : '1.0.0');
+  const minNativeShellVersion = normalizeSemverString(typeof obj.minNativeShellVersion === 'string' ? obj.minNativeShellVersion : '');
   if (!minNativeShellVersion) throw new Error('更新清单缺少合法的壳版本要求 (minNativeShellVersion)');
   const publishedAt = typeof obj.publishedAt === 'string' && obj.publishedAt.trim() ? obj.publishedAt.trim() : new Date(0).toISOString();
   if (/[\x00-\x20\x7f|]/.test(publishedAt)) throw new Error('更新清单发布时间格式非法 (publishedAt)');

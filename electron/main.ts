@@ -5,15 +5,12 @@ import { ClashMonitor } from './clash';
 import { GuardCoordinator } from './guard';
 import { PrivateProxyService } from './kernel';
 import {
-  configureAppUserData, ConfigStore, GeoIpService, handoffFromLegacyExeIfNeeded, LEGACY_APP_EXE_NAME,
-  MIGRATED_FROM_LEGACY_ARG, migrateLegacyInstallShortcutsAndExe, reconcileAutoLaunchOnStartup,
+  ConfigStore, GeoIpService, reconcileAutoLaunchOnStartup,
   shouldStartSilentlyInTray, tryRelaunchAsWindowsAdmin,
 } from './system';
 import { AlertWindowManager, MainWindowManager, registerGuardIpcHandlers, TrayController } from './ui';
 import { recordUpdateBootEvent, UpdaterService } from './updater';
-import { getRawFs } from './utils/rawFs';
 
-configureAppUserData();
 const IS_POST_UPDATE_BOOT = process.argv.some((a) => a.startsWith('--updated-from='));
 let postUpdateHandshakeDone = false;
 
@@ -113,17 +110,6 @@ if (!app.requestSingleInstanceLock()) {
       process.removeListener('unhandledRejection', handlePostUpdateBootFatal);
     }
 
-    if (app.isPackaged && (await handoffFromLegacyExeIfNeeded(process.argv, () => {
-      isQuitting = true;
-      trayController?.destroy();
-      trayController = undefined;
-      stopBackgroundServices();
-      app.releaseSingleInstanceLock();
-    }))) {
-      app.exit(0);
-      return;
-    }
-
     try { await coordinator.start(); }
     catch (err) {
       console.error('[GuardCoordinator Start Error]', err);
@@ -132,20 +118,6 @@ if (!app.requestSingleInstanceLock()) {
 
     setTimeout(() => {
       if (isQuitting || !configStore || !coordinator) return;
-      if (app.isPackaged) {
-        const appDir = path.dirname(process.execPath);
-        const shouldRunBrandMigration =
-          process.argv.includes(MIGRATED_FROM_LEGACY_ARG) ||
-          IS_POST_UPDATE_BOOT ||
-          getRawFs().existsSync(path.join(appDir, LEGACY_APP_EXE_NAME));
-        if (shouldRunBrandMigration) {
-          void migrateLegacyInstallShortcutsAndExe({
-            appDir,
-            currentExePath: process.execPath,
-            waitForLegacyExit: process.argv.includes(MIGRATED_FROM_LEGACY_ARG),
-          }).catch(() => undefined);
-        }
-      }
       void reconcileAutoLaunchOnStartup(configStore.get().autoLaunch).then((effectiveAutoLaunch) => {
         if (!isQuitting && configStore && coordinator && effectiveAutoLaunch !== configStore.get().autoLaunch) {
           configStore.update({ autoLaunch: effectiveAutoLaunch });

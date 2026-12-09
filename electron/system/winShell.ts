@@ -70,13 +70,6 @@ export function sha256FileChunkedSync(filePath: string, useRawFs = false): strin
   return sha256;
 }
 
-export function configureAppUserData(): void {
-  const defaultDirectory = path.join(app.getPath('appData'), app.getName());
-  if (path.resolve(app.getPath('userData')) === path.resolve(defaultDirectory)) {
-    app.setPath('userData', path.join(app.getPath('appData'), '代理地区卫士'));
-  }
-}
-
 export function isRunningAsWindowsAdmin(): boolean {
   if (process.platform !== 'win32') return true;
   try { execFileSync('fltmc.exe', [], { stdio: 'ignore', windowsHide: true, timeout: 1500 }); return true; }

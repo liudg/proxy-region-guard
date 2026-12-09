@@ -1,7 +1,6 @@
 import { app } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { ANTIGRAVITY_CLI_COMMAND, normalizeCliCommandName } from '../../src/shared/cliCommands';
 import { AppConfig, ThemeMode } from '../../src/shared/types';
 import { atomicWriteJsonSync } from './winShell';
 
@@ -19,14 +18,6 @@ const strTrim = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const optStr = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const portOr = (v: unknown, def: number): number => { const n = Number(v); return Number.isFinite(n) && n >= 1024 && n <= 65535 ? Math.round(n) : def; };
 const themeModeOr = (v: unknown, def: ThemeMode): ThemeMode => (v === 'system' || v === 'light' || v === 'dark' ? v : def);
-
-function resolveAntigravityCliEnabled(raw: Record<string, unknown>, def: boolean): boolean {
-  if (typeof raw.antigravityCliEnabled === 'boolean') return raw.antigravityCliEnabled;
-  if (Array.isArray(raw.dedicatedCliCommands)) {
-    return raw.dedicatedCliCommands.some((item) => typeof item === 'string' && normalizeCliCommandName(item) === ANTIGRAVITY_CLI_COMMAND);
-  }
-  return def;
-}
 
 function normalizeConfig(rawInput: Partial<AppConfig> & Record<string, unknown>): AppConfig {
   const hb = Number(rawInput.heartbeatIntervalSec);
@@ -54,7 +45,7 @@ function normalizeConfig(rawInput: Partial<AppConfig> & Record<string, unknown>)
     antigravityClashProfileName: antigravityClashNode ? optStr(rawInput.antigravityClashProfileName) : null,
     antigravityDedicatedPort,
     antigravityExePath: strTrim(rawInput.antigravityExePath),
-    antigravityCliEnabled: resolveAntigravityCliEnabled(rawInput, DEFAULT_CONFIG.antigravityCliEnabled),
+    antigravityCliEnabled: boolOr(rawInput.antigravityCliEnabled, DEFAULT_CONFIG.antigravityCliEnabled),
     autoCheckUpdates: boolOr(rawInput.autoCheckUpdates, DEFAULT_CONFIG.autoCheckUpdates),
     useUpdateMirrorFallback: boolOr(rawInput.useUpdateMirrorFallback, DEFAULT_CONFIG.useUpdateMirrorFallback),
   };

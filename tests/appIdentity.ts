@@ -4,7 +4,6 @@ import { ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { configureAppUserData } from '../electron/system';
 
 const root = process.env.GUARD_TEST_DATA;
 if (!root) throw new Error('实例测试需要独立数据目录');
@@ -13,10 +12,9 @@ app.setPath('appData', root);
 
 const role = process.env.GUARD_IDENTITY_ROLE;
 if (role) {
-  app.setName(role === 'development' ? 'proxy-region-guard' : 'AI 专线');
+  app.setName('proxy-region-guard');
   app.setPath('userData', path.join(root, app.getName()));
-  configureAppUserData();
-  assert.equal(app.getPath('userData'), path.join(root, '代理地区卫士'));
+  assert.equal(app.getPath('userData'), path.join(root, 'proxy-region-guard'));
   const locked = app.requestSingleInstanceLock();
   process.send?.({ locked });
   if (!locked) app.exit(0);
@@ -44,9 +42,16 @@ if (role) {
   });
 
   (async () => {
+    const rootPkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { name?: string; productName?: string };
+    assert.equal(rootPkg.name, 'proxy-region-guard');
+    assert.equal(rootPkg.productName, undefined, '根目录 package.json 不应声明中文 productName');
+
+    const pkgReleaseSrc = fs.readFileSync(path.join(process.cwd(), 'scripts', 'package-release.mjs'), 'utf8');
+    assert.ok(pkgReleaseSrc.includes("APP_DIST_DIR_NAME = 'ProxyRegionGuard-win32-x64'"), '发布目录名必须为纯英文 ProxyRegionGuard-win32-x64');
+    assert.ok(!/productName\s*:\s*['"]/.test(pkgReleaseSrc), 'app.asar 的 package.json 不应写入中文 productName');
+
     const customDir = path.join(root, 'desktop-acceptance');
     app.setPath('userData', customDir);
-    configureAppUserData();
     assert.equal(app.getPath('userData'), customDir);
 
     const first = launch('development'), firstReady = message(first, 'ready');
@@ -68,7 +73,7 @@ if (role) {
     const thirdExit = once(third, 'exit');
     third.send('quit');
     assert.equal((await thirdExit)[0], 0);
-    console.log('通过：默认数据目录一致、重复启动通知已有实例、退出释放实例锁、独立验收目录保持有效');
+    console.log('通过：英文默认数据目录 proxy-region-guard 一致、无中文打包目录、重复启动通知已有实例、退出释放实例锁');
   })().then(() => app.exit(0)).catch((err) => {
     console.error(err);
     for (const c of children) if (c.exitCode === null) c.kill();

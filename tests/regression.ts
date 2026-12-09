@@ -24,7 +24,7 @@ import { assertPortReleased, closeServer, freePort, listen, root, stageMihomoCor
 import { validateSnapshots } from './snapshotValidation';
 import { validateWindowsLocaleHandling } from './winLocaleValidation';
 
-const core = path.join(root, '中文内核 文件'), kernelRoot = path.join(root, '代理地区卫士', '内核 配置'), referenceRoot = path.join(root, 'reference');
+const core = path.join(root, '中文内核 文件'), kernelRoot = path.join(root, '中文 路径', '内核 配置'), referenceRoot = path.join(root, 'reference');
 let service: PrivateProxyService | undefined, reference: PrivateKernel | undefined, server: http.Server | undefined;
 let stream: http.IncomingMessage | undefined, monitor: ClashMonitor | undefined, neighbor: ChildProcess | undefined;
 const sockets = new Set<net.Socket>();

@@ -97,7 +97,6 @@ namespace ProxyRegionGuard.CliShim {
         [DataMember(Name = "shimsDir", EmitDefaultValue = false)] public string ShimsDir;
         [DataMember(Name = "wantUser", EmitDefaultValue = false)] public bool WantUser;
         [DataMember(Name = "regSubKey", EmitDefaultValue = false)] public string RegSubKey;
-        [DataMember(Name = "cleanupSys", EmitDefaultValue = false)] public bool CleanupSys;
         [DataMember(Name = "skipBroadcast", EmitDefaultValue = false)] public bool SkipBroadcast;
         [DataMember(Name = "targetPid", EmitDefaultValue = false)] public uint TargetPid;
         [DataMember(Name = "iconUid", EmitDefaultValue = false)] public uint IconUid;
@@ -416,14 +415,6 @@ namespace ProxyRegionGuard.CliShim {
             string subKey = String.IsNullOrEmpty(req.RegSubKey) ? "Environment" : req.RegSubKey;
             bool changed = UpdateRegistryPathKey(Registry.CurrentUser, subKey, shimsDir, req.WantUser);
             const string sysKeyPath = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-            if (req.CleanupSys) {
-                try {
-                    bool hasLegacy = false;
-                    using (RegistryKey sk = Registry.LocalMachine.OpenSubKey(sysKeyPath, false))
-                        if (sk != null) hasLegacy = PathListContainsDir((sk.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames) ?? "").ToString(), shimsDir);
-                    if (hasLegacy && UpdateRegistryPathKey(Registry.LocalMachine, sysKeyPath, shimsDir, false)) changed = true;
-                } catch { }
-            }
             if (changed && !req.SkipBroadcast) { IntPtr res; SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, IntPtr.Zero, "Environment", SMTO_ABORTIFHUNG, 1500, out res); }
             string sysExp = "", usrExp = "";
             try { using (RegistryKey sk = Registry.LocalMachine.OpenSubKey(sysKeyPath, false)) if (sk != null) sysExp = (sk.GetValue("Path", "") ?? "").ToString(); } catch { }

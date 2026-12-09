@@ -238,13 +238,13 @@ async function run(): Promise<void> {
   const testRegRoot = `HKCU\\${testRegSubKey}`, tzKey = `${testRegRoot}\\Tz`, geoKey = `${testRegRoot}\\Geo`, envSubKey = `${testRegSubKey}\\Environment`, envRegFull = `HKCU\\${envSubKey}`;
 
   const [claudePort, agPort] = await Promise.all([freePort(), freePort()]);
-  const legacyConfigPath = path.join(app.getPath('userData'), 'guard-config.json');
-  fs.mkdirSync(path.dirname(legacyConfigPath), { recursive: true });
-  fs.writeFileSync(legacyConfigPath, JSON.stringify({ dedicatedCliCommands: ['codex', 'AGY.exe'] }), 'utf-8');
-  const migratedStore = new ConfigStore();
-  assert.equal(migratedStore.get().antigravityCliEnabled, true);
-  assert.equal(migratedStore.get().themeMode, 'system');
-  const store = migratedStore, privateProxies = new PrivateProxyService(path.join(root, 'private-proxies'), coreDir);
+  const configPath = path.join(app.getPath('userData'), 'guard-config.json');
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(configPath, JSON.stringify({ dedicatedCliCommands: ['codex', 'AGY.exe'] }), 'utf-8');
+  const store = new ConfigStore();
+  assert.equal(store.get().antigravityCliEnabled, false, '不应再兼容旧字段 dedicatedCliCommands');
+  assert.equal(store.get().themeMode, 'system');
+  const privateProxies = new PrivateProxyService(path.join(root, 'private-proxies'), coreDir);
   let coordinator: GuardCoordinator | null = null;
 
   try {
@@ -404,7 +404,7 @@ async function run(): Promise<void> {
       await coordinator.updateConfig({ antigravityCliEnabled: true });
     } finally { await killAndWaitChildExit(lockedAgyHolder); }
     await coordinator.cliShims.sync(baseSyncOpts);
-    console.log('通过：agy 旧配置迁移、遗留 codex 清理、防注入批处理保留、非侵入关停与运行中 .exe 无损热替换');
+    console.log('通过：忽略旧字段 dedicatedCliCommands、遗留 codex 清理、防注入批处理保留、非侵入关停与运行中 .exe 无损热替换');
 
     regAddValue(tzKey, 'TimeZoneKeyName', 'Tokyo Standard Time');
     regAddValue(geoKey, 'Name', 'JP'); regAddValue(geoKey, 'Nation', '122');

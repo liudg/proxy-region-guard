@@ -11,6 +11,8 @@ import { buildCleanPowerShellEnv, getArgValue, loadUpdateManifestModuleSync, res
 const execFileAsync = promisify(execFile);
 const gzipAsync = promisify(zlib.gzip);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const APP_DIST_DIR_NAME = 'ProxyRegionGuard-win32-x64';
+const APP_EXE_NAME = 'AI 专线.exe';
 const { parseSemver: parseSemverRaw, buildUpdateSignaturePayload, validateUpdateManifestStructure, BUILTIN_UPDATE_PUBLIC_KEY_SPKI_B64 } = loadUpdateManifestModuleSync();
 
 function parseVersionStrict(raw) {
@@ -198,14 +200,14 @@ async function main() {
     ]);
 
     console.log('2/7 正在暂存区组装 Windows x64 正式发布目录...');
-    const stagedAppDir = path.join(buildStagingRoot, 'AI 专线-win32-x64');
+    const stagedAppDir = path.join(buildStagingRoot, APP_DIST_DIR_NAME);
     copyDirFiltered(electronDistDir, stagedAppDir);
 
     console.log('3/7 正在打包应用核心代码 (app.asar) 与离线 GeoIP 数据库...');
     const stageAsarSrcDir = path.join(buildStagingRoot, '.stage-app');
     fs.mkdirSync(path.join(stageAsarSrcDir, 'dist-electron'), { recursive: true });
     fs.writeFileSync(path.join(stageAsarSrcDir, 'package.json'), JSON.stringify({
-      name: rootPkg.name || 'proxy-region-guard', productName: 'AI 专线', version: appVersion,
+      name: rootPkg.name || 'proxy-region-guard', version: appVersion,
       description: rootPkg.description || 'AI 专线 - Claude 与 Antigravity 专属线路与区域管理', main: 'dist-electron/main.js',
     }, null, 2), 'utf-8');
 
@@ -238,7 +240,7 @@ async function main() {
     fs.writeFileSync(path.join(targetResourcesDir, 'shell-meta.json'), JSON.stringify({ shellVersion: appVersion, electronVersion }, null, 2), 'utf-8');
 
     console.log('4/7 正在写入可执行文件名称与图标元数据...');
-    const stagedDestExe = path.join(stagedAppDir, 'AI 专线.exe');
+    const stagedDestExe = path.join(stagedAppDir, APP_EXE_NAME);
     fs.renameSync(path.join(stagedAppDir, 'electron.exe'), stagedDestExe);
     await stampExeResourcesWithRetry(stagedDestExe, icoPath, windowsNumericVersion, appVersion);
 
@@ -283,7 +285,7 @@ async function main() {
     const stagedLatestPath = path.join(buildStagingRoot, 'latest.json');
     fs.writeFileSync(stagedLatestPath, JSON.stringify({ ...unsignedManifest, signature }, null, 2) + '\n', 'utf-8');
 
-    const appOutDir = path.join(releaseRoot, 'AI 专线-win32-x64'), destExe = path.join(appOutDir, 'AI 专线.exe');
+    const appOutDir = path.join(releaseRoot, APP_DIST_DIR_NAME), destExe = path.join(appOutDir, APP_EXE_NAME);
     console.log('7/7 正在原地原子切换正式发布目录并清理旧产物...');
     const wasGuardRunning = isFileLocked(destExe) || findPidsInDirectory(appOutDir).length > 0;
     if (wasGuardRunning) {
@@ -292,7 +294,7 @@ async function main() {
       await stopGuardInDirectory(appOutDir, destExe);
     }
 
-    const backupDir = path.join(releaseRoot, `AI 专线-win32-x64.old-${process.pid}`);
+    const backupDir = path.join(releaseRoot, `${APP_DIST_DIR_NAME}.old-${process.pid}`);
     fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     const hadExisting = fs.existsSync(appOutDir);
     if (hadExisting) await renameWithRetry(appOutDir, backupDir);
@@ -310,7 +312,7 @@ async function main() {
     fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 
     if (!outDirArg) {
-      const keep = new Set(['AI 专线-win32-x64', zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot)]);
+      const keep = new Set([APP_DIST_DIR_NAME, zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot)]);
       if (resolvedNotesFile && path.dirname(resolvedNotesFile).toLowerCase() === releaseRoot.toLowerCase()) keep.add(path.basename(resolvedNotesFile));
       for (const entry of fs.readdirSync(releaseRoot)) {
         if (!keep.has(entry)) fs.rmSync(path.join(releaseRoot, entry), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

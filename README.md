@@ -1,19 +1,19 @@
-# 代理地区卫士
+# AI 专线
 
-Windows 专属代理通道与防泄露守护工具，为 **Claude（桌面端 + 终端 `claude` CLI）** 提供三重地区锁区与熔断保护，并为 **Antigravity 桌面端与通用 Agent CLI（`codex`、`gemini`、`agy` 及自定义命令）** 提供独立的纯专属代理绑定。
+Windows 专属代理通道与防泄露管理工具，为 **Claude（桌面端 + 终端 `claude` CLI）** 提供三重地区锁区与熔断保护，并为 **Antigravity（桌面端 + 终端 `agy` CLI）** 提供独立的纯专属代理绑定。
 
 ## 核心工作区
 
 ### 1. Claude 守护（桌面端 + 终端 `claude` CLI）
 - 使用独立的私有 Mihomo 进程（默认本地端口 `127.0.0.1:27897`），默认开启本地 IPv4 强制桥接（经代理内 DoH 仅解析 A 记录并阻断 IPv6 切栈）。
-- **启动前三重校验**：不论点击界面启动 Claude Desktop，还是在任意终端执行 `claude`（Claude Code），均先校验 **专属节点出口 + `claude.ai/cdn-cgi/trace` 离线 `.mmdb` 共识 + Windows 系统区域与时区**。卫士未启动或任一校验不通过时直接在启动前阻断，零裸奔请求发出。
+- **启动前三重校验**：不论点击界面启动 Claude Desktop，还是在任意终端执行 `claude`（Claude Code），均先校验 **专属节点出口 + `claude.ai/cdn-cgi/trace` 离线 `.mmdb` 共识 + Windows 系统区域与时区**。未启动或任一校验不通过时直接在启动前阻断，零裸奔请求发出。
 - **多会话共享出口锁定与毫秒级熔断**：桌面端与多个终端 `claude` CLI 会话共享锁定的初始出口 IP 基线。确认内核退出、出口 IP 漂移、地区或系统时区冲突时，先毫秒级掐断全部活跃连接，再通过 Win32 Job Object 与进程树核验连根终止会话；探测暂不可达时进入每 5 秒执行的后台复核并保留当前会话。
 - **一键时区同步与还原**：内置一键同步系统时区/区域至 Claude 节点国家，以及安全还原中国时区（自动确认全部 Claude 会话已退出后再切回）。
 
-### 2. 专属代理（Antigravity & 通用 Agent CLI）
-- 使用独立的私有 Mihomo 进程（默认本地端口 `127.0.0.1:27898`），与 Antigravity 桌面端及已开启接管的非 Claude CLI（内置 `codex`、`gemini`、`agy` 快捷开关，并支持添加任意自定义 Agent CLI 命令）共用同一专属节点。
-- **跨通道零泄露隔离**：非 Claude 专属代理通道在内核层硬性拒绝 `claude.ai`、`anthropic.com`、`claude.com` 域名，防止终端内跨工具调用时意外经非 Claude 节点漏出流量。
-- **无侵入轻量运行**：仅对开启接管的 CLI 命令通过用户 `PATH` 原生垫片注入代理环境变量与回环 `NO_PROXY` 保护，不污染全局环境变量，不影响同终端 `git`、`npm` 等常规命令。运行期不限制系统时区、断网不强杀会话；从托盘退出卫士后，Antigravity、通用 CLI 与私有代理内核继续运行。
+### 2. Antigravity 专线（桌面端 + 终端 `agy` CLI）
+- 使用独立的私有 Mihomo 进程（默认本地端口 `127.0.0.1:27898`），供 Antigravity 桌面端及已开启接管的 `agy` 命令行共用同一专属节点。
+- **跨通道零泄露隔离**：Antigravity 专属代理通道在内核层硬性拒绝 `claude.ai`、`anthropic.com`、`claude.com` 域名，防止终端内跨工具调用时意外经非 Claude 节点漏出流量。
+- **无侵入轻量运行**：仅对开启接管的 CLI 命令通过用户 `PATH` 原生垫片注入代理环境变量与回环 `NO_PROXY` 保护，不污染全局环境变量，不影响同终端 `git`、`npm` 等常规命令。运行期不限制系统时区、断网不强杀会话；从托盘退出后，Antigravity、`agy` 与私有代理内核继续运行。
 
 ## 独立节点快照与内核自愈
 
