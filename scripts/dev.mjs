@@ -1,27 +1,19 @@
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { createServer } from 'vite';
 import { getElectronEsbuildOptions, syncBundledMmdb } from './build-electron.mjs';
 import { compileGuardCliShim } from './compile-cli-shim.mjs';
+import { rootDir } from './script-utils.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, '..');
-const require = createRequire(import.meta.url);
-const electronExePath = require('electron');
+const electronExePath = createRequire(import.meta.url)('electron');
 
 async function startDev() {
-  const viteServer = await createServer({
-    root: rootDir,
-    configFile: path.join(rootDir, 'vite.config.ts'),
-  });
-
+  const viteServer = await createServer({ root: rootDir, configFile: path.join(rootDir, 'vite.config.ts') });
   await viteServer.listen();
-  const address = viteServer.httpServer?.address();
-  const port = typeof address === 'object' && address ? address.port : 5179;
-  const devUrl = `http://localhost:${port}`;
+  const addr = viteServer.httpServer?.address();
+  const devUrl = `http://localhost:${typeof addr === 'object' && addr ? addr.port : 5179}`;
   console.log(`[Dev] Vite renderer ready at ${devUrl}`);
 
   syncBundledMmdb();
@@ -31,14 +23,7 @@ async function startDev() {
 
   const env = { ...process.env, VITE_DEV_SERVER_URL: devUrl };
   delete env.ELECTRON_RUN_AS_NODE;
-
-  const child = spawn(electronExePath, ['.'], {
-    cwd: rootDir,
-    env,
-    stdio: 'inherit',
-    shell: false,
-  });
-
+  const child = spawn(electronExePath, ['.'], { cwd: rootDir, env, stdio: 'inherit', shell: false });
   child.on('exit', async (code) => {
     await esbuildCtx.dispose();
     await viteServer.close();
@@ -46,7 +31,4 @@ async function startDev() {
   });
 }
 
-startDev().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+startDev().catch((err) => { console.error(err); process.exit(1); });

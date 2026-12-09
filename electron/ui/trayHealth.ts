@@ -1,27 +1,9 @@
-import { ChildProcess, execFile } from 'node:child_process';
-import * as os from 'node:os';
-import {
-  CachedProcessSnapshot,
-  getCachedRunningProcessesSnapshot,
-  resolveWindowsPowerShellExe,
-  RunningProcEntry,
-} from '../system';
+import { ChildProcess } from 'node:child_process';
+import { CachedProcessSnapshot, callWin32Helper, getCachedRunningProcessesSnapshot, isPidAlive, RunningProcEntry } from '../system';
 
-/**
- * Electron Windows 托盘底层 (shell/browser/ui/win/notify_icon_host.h) 中：
- * kBaseIconId = 2，初始 next_icon_id_ = 1，因此进程内首个 new Tray() 的固定 uID 为 3。
- * 复用同一个 Tray 实例并通过 TaskbarCreated 触发其内部 ResetIcon()，可保持 uID=3 不变，
- * 避免产生新 uID 导致用户在 Windows 11 任务栏固定的托盘图标 (IsPromoted=1) 退回折叠区。
- */
 export const ELECTRON_FIRST_TRAY_UID = 3;
-
-const STARTUP_RETRY_DELAYS_MS = [
-  800, 1500, 2500, 4000, 6000, 8000, 10000, 15000, 20000, 30000,
-] as const;
-
-const CONTINUITY_CHECK_INTERVAL_MS = 5000;
-const HIDE_TO_TRAY_VERIFY_COOLDOWN_MS = 15000;
-const EXHAUSTED_FALLBACK_POLL_MS = 60000;
+export const isPidAliveFast = isPidAlive;
+const STARTUP_RETRY_DELAYS_MS = [800, 1500, 2500, 4000, 6000, 8000, 10000, 15000, 20000, 30000] as const;
 
 export interface TrayWin32ProbeResult {
   probeOk: boolean;
@@ -34,12 +16,7 @@ export interface TrayWin32ProbeResult {
   healed: boolean;
 }
 
-export type TrayProbeRunner = (
-  targetPid: number,
-  iconUid: number,
-  tooltip: string,
-  onSpawn?: (child: ChildProcess) => void
-) => Promise<TrayWin32ProbeResult>;
+export type TrayProbeRunner = (targetPid: number, iconUid: number, tooltip: string, onSpawn?: (child: ChildProcess) => void) => Promise<TrayWin32ProbeResult>;
 
 export interface TrayHealthManagerOptions {
   isAutoStart: boolean;
@@ -59,250 +36,42 @@ export interface TrayHealthManagerOptions {
   hideVerifyCooldownMs?: number;
 }
 
-export function isPidAliveFast(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 4) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === 'EPERM';
-  }
-}
+const FALLBACK_PROBE_RESULT: TrayWin32ProbeResult = {
+  probeOk: false, desktopInteractive: false, taskbarReady: false, explorerPid: 0, shellTrayHwnd: '0', hostFound: false, iconAlive: false, healed: false,
+};
 
 export function truncateTrayTooltipSafe(raw: string, maxUtf16Units = 127): string {
   if (!raw || maxUtf16Units <= 0) return '';
   const clean = String(raw).replace(/\0/g, '');
-  if (!clean) return '';
-  if (clean.length <= maxUtf16Units) return clean;
+  if (!clean || clean.length <= maxUtf16Units) return clean;
   let end = maxUtf16Units;
   const lastCode = clean.charCodeAt(end - 1);
-  // 防止截断落在 UTF-16 高代理项 (0xD800..0xDBFF) 上产生孤立代理半字
-  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-    end--;
-  }
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end--;
   return clean.slice(0, end);
 }
 
-const POWERSHELL_TRAY_PROBE_SCRIPT = [
-  '$ErrorActionPreference = "Stop"',
-  'Add-Type -TypeDefinition @"',
-  'using System;',
-  'using System.Runtime.InteropServices;',
-  'using System.Text;',
-  'public static class GuardTrayBridge {',
-  '  private const uint NIM_MODIFY = 0x00000001;',
-  '  private const uint NIF_TIP = 0x00000004;',
-  '  private const uint SMTO_ABORTIFHUNG = 0x0002;',
-  '  private const uint DESKTOP_READOBJECTS = 0x0001;',
-  '  private const int UOI_NAME = 2;',
-  '  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]',
-  '  public struct NOTIFYICONDATAW {',
-  '    public uint cbSize;',
-  '    public IntPtr hWnd;',
-  '    public uint uID;',
-  '    public uint uFlags;',
-  '    public uint uCallbackMessage;',
-  '    public IntPtr hIcon;',
-  '    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;',
-  '    public uint dwState;',
-  '    public uint dwStateMask;',
-  '    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;',
-  '    public uint uTimeoutOrVersion;',
-  '    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;',
-  '    public uint dwInfoFlags;',
-  '    public Guid guidItem;',
-  '    public IntPtr hBalloonIcon;',
-  '  }',
-  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
-  '  private static extern IntPtr FindWindowW(string lpClassName, IntPtr lpWindowName);',
-  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
-  '  private static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string lpszClass, IntPtr lpszWindow);',
-  '  [DllImport("user32.dll")]',
-  '  private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
-  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
-  '  private static extern uint RegisterWindowMessageW(string lpString);',
-  '  [DllImport("user32.dll")]',
-  '  private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);',
-  '  [DllImport("user32.dll")]',
-  '  private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);',
-  '  [DllImport("user32.dll")]',
-  '  private static extern bool CloseDesktop(IntPtr hDesktop);',
-  '  [DllImport("user32.dll")]',
-  '  private static extern IntPtr GetThreadDesktop(uint dwThreadId);',
-  '  [DllImport("kernel32.dll")]',
-  '  private static extern uint GetCurrentThreadId();',
-  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
-  '  private static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);',
-  '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
-  '  private static extern bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);',
-  '  private static string ReadDesktopName(IntPtr hDesk) {',
-  '    if (hDesk == IntPtr.Zero) return string.Empty;',
-  '    var sb = new StringBuilder(128);',
-  '    uint needed = 0;',
-  '    if (!GetUserObjectInformationW(hDesk, UOI_NAME, sb, (uint)(sb.Capacity * 2), out needed)) return string.Empty;',
-  '    return sb.ToString();',
-  '  }',
-  '  private static bool IsActiveInteractiveDesktop() {',
-  '    IntPtr hThreadDesk = GetThreadDesktop(GetCurrentThreadId());',
-  '    string threadName = ReadDesktopName(hThreadDesk);',
-  '    if (!string.Equals(threadName, "Default", StringComparison.OrdinalIgnoreCase)) return false;',
-  '    IntPtr hInput = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);',
-  '    if (hInput == IntPtr.Zero) return false;',
-  '    try {',
-  '      string inputName = ReadDesktopName(hInput);',
-  '      return string.Equals(inputName, "Default", StringComparison.OrdinalIgnoreCase);',
-  '    } finally {',
-  '      CloseDesktop(hInput);',
-  '    }',
-  '  }',
-  '  private static IntPtr FindHostWindow(uint targetPid) {',
-  '    IntPtr cur = IntPtr.Zero;',
-  '    for (int i = 0; i < 4096; i++) {',
-  '      cur = FindWindowExW(IntPtr.Zero, cur, "Electron_NotifyIconHostWindow", IntPtr.Zero);',
-  '      if (cur == IntPtr.Zero) return IntPtr.Zero;',
-  '      uint pid = 0;',
-  '      GetWindowThreadProcessId(cur, out pid);',
-  '      if (pid == targetPid) return cur;',
-  '    }',
-  '    return IntPtr.Zero;',
-  '  }',
-  '  private static bool TryModifyTip(IntPtr hostHwnd, uint iconUid, string tip) {',
-  '    var nid = new NOTIFYICONDATAW();',
-  '    nid.cbSize = (uint)Marshal.SizeOf(typeof(NOTIFYICONDATAW));',
-  '    nid.hWnd = hostHwnd;',
-  '    nid.uID = iconUid;',
-  '    nid.uFlags = NIF_TIP;',
-  '    nid.szTip = tip ?? string.Empty;',
-  '    return Shell_NotifyIconW(NIM_MODIFY, ref nid);',
-  '  }',
-  '  public static string ProbeAndHeal(uint targetPid, uint iconUid, string rawTip) {',
-  '    string tip = rawTip ?? string.Empty;',
-  '    if (tip.Length > 127) {',
-  '      int len = 127;',
-  '      if (char.IsHighSurrogate(tip[len - 1])) len--;',
-  '      tip = tip.Substring(0, len);',
-  '    }',
-  '    string deskFlag = IsActiveInteractiveDesktop() ? "1" : "0";',
-  '    IntPtr hostHwnd = FindHostWindow(targetPid);',
-  '    bool hostFound = hostHwnd != IntPtr.Zero;',
-  '    IntPtr shellTrayHwnd = FindWindowW("Shell_TrayWnd", IntPtr.Zero);',
-  '    if (shellTrayHwnd == IntPtr.Zero) {',
-  '      return deskFlag + "|0|0|0|" + (hostFound ? "1" : "0") + "|0|0";',
-  '    }',
-  '    uint explorerPid = 0;',
-  '    GetWindowThreadProcessId(shellTrayHwnd, out explorerPid);',
-  '    if (!hostFound) {',
-  '      return deskFlag + "|1|" + explorerPid + "|" + shellTrayHwnd.ToInt64() + "|0|0|0";',
-  '    }',
-  '    if (TryModifyTip(hostHwnd, iconUid, tip)) {',
-  '      return deskFlag + "|1|" + explorerPid + "|" + shellTrayHwnd.ToInt64() + "|1|1|0";',
-  '    }',
-  '    uint wm = RegisterWindowMessageW("TaskbarCreated");',
-  '    if (wm != 0) {',
-  '      IntPtr unused = IntPtr.Zero;',
-  '      SendMessageTimeoutW(hostHwnd, wm, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 3000, out unused);',
-  '    }',
-  '    bool aliveAfter = TryModifyTip(hostHwnd, iconUid, tip);',
-  '    return deskFlag + "|1|" + explorerPid + "|" + shellTrayHwnd.ToInt64() + "|1|" + (aliveAfter ? "1|1" : "0|0");',
-  '  }',
-  '}',
-  '"@',
-  '$res = [GuardTrayBridge]::ProbeAndHeal([uint32]$env:GUARD_TRAY_PID, [uint32]$env:GUARD_TRAY_UID, [string]$env:GUARD_TRAY_TIP)',
-  'Write-Output ("GUARD_TRAY_RESULT:" + $res)',
-].join('\r\n');
+const TRAY_STDOUT_RE = /GUARD_TRAY_RESULT:(0|1)\|(0|1)\|(\d+)\|(-?\d+)\|(0|1)\|(0|1)\|(0|1)/;
 
 export function parseTrayProbeStdout(stdout: string): TrayWin32ProbeResult | null {
   if (!stdout) return null;
-  const m =
-    /GUARD_TRAY_RESULT:(0|1)\|(0|1)\|(\d+)\|(-?\d+)\|(0|1)\|(0|1)\|(0|1)/.exec(stdout);
-  if (!m) return null;
-  return {
-    probeOk: true,
-    desktopInteractive: m[1] === '1',
-    taskbarReady: m[2] === '1',
-    explorerPid: Number(m[3]) || 0,
-    shellTrayHwnd: m[4],
-    hostFound: m[5] === '1',
-    iconAlive: m[6] === '1',
-    healed: m[7] === '1',
-  };
+  const m = TRAY_STDOUT_RE.exec(stdout);
+  return m ? {
+    probeOk: true, desktopInteractive: m[1] === '1', taskbarReady: m[2] === '1', explorerPid: Number(m[3]) || 0,
+    shellTrayHwnd: m[4], hostFound: m[5] === '1', iconAlive: m[6] === '1', healed: m[7] === '1',
+  } : null;
 }
 
-export const probeAndHealWindowsTray: TrayProbeRunner = (
-  targetPid,
-  iconUid,
-  tooltip,
-  onSpawn
-) => {
+export const probeAndHealWindowsTray: TrayProbeRunner = async (targetPid, iconUid, tooltip) => {
   if (process.platform !== 'win32') {
-    return Promise.resolve({
-      probeOk: true,
-      desktopInteractive: true,
-      taskbarReady: true,
-      explorerPid: 1,
-      shellTrayHwnd: '1',
-      hostFound: true,
-      iconAlive: true,
-      healed: false,
-    });
+    return { probeOk: true, desktopInteractive: true, taskbarReady: true, explorerPid: 1, shellTrayHwnd: '1', hostFound: true, iconAlive: true, healed: false };
   }
-
-  return new Promise<TrayWin32ProbeResult>((resolve) => {
-    const fallback: TrayWin32ProbeResult = {
-      probeOk: false,
-      desktopInteractive: false,
-      taskbarReady: false,
-      explorerPid: 0,
-      shellTrayHwnd: '0',
-      hostFound: false,
-      iconAlive: false,
-      healed: false,
-    };
-
-    try {
-      const safeTip = truncateTrayTooltipSafe(tooltip);
-      const child = execFile(
-        resolveWindowsPowerShellExe(),
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-WindowStyle',
-          'Hidden',
-          '-Command',
-          POWERSHELL_TRAY_PROBE_SCRIPT,
-        ],
-        {
-          cwd: os.tmpdir(),
-          windowsHide: true,
-          timeout: 15000,
-          env: {
-            ...process.env,
-            GUARD_TRAY_PID: String(targetPid),
-            GUARD_TRAY_UID: String(iconUid),
-            GUARD_TRAY_TIP: safeTip,
-          },
-        },
-        (err, stdout) => {
-          if (err || !stdout) {
-            resolve(fallback);
-            return;
-          }
-          resolve(parseTrayProbeStdout(String(stdout)) ?? fallback);
-        }
-      );
-
-      onSpawn?.(child);
-    } catch {
-      resolve(fallback);
-    }
-  });
+  try {
+    const res = await callWin32Helper('trayProbe', { targetPid, iconUid, tip: truncateTrayTooltipSafe(tooltip) }, { timeoutMs: 5000 });
+    return res.trayResult ? parseTrayProbeStdout(`GUARD_TRAY_RESULT:${res.trayResult}`) ?? { ...FALLBACK_PROBE_RESULT } : { ...FALLBACK_PROBE_RESULT };
+  } catch { return { ...FALLBACK_PROBE_RESULT }; }
 };
 
 export class TrayHealthManager {
-  private readonly isAutoStart: boolean;
   private readonly getTooltip: () => string;
   private readonly onSyncTray: (healed: boolean) => void;
   private readonly onHealed?: (explorerPid: number) => void;
@@ -310,7 +79,7 @@ export class TrayHealthManager {
   private readonly targetPid: number;
   private readonly iconUid: number;
   private readonly probeRunner: TrayProbeRunner;
-  private readonly isPidAlive: (pid: number) => boolean;
+  private readonly checkPidAlive: (pid: number) => boolean;
   private readonly getCachedProcessSnapshot: () => CachedProcessSnapshot | null;
   private readonly initialDelayMs: number;
   private readonly retryDelaysMs: readonly number[];
@@ -335,7 +104,6 @@ export class TrayHealthManager {
   private stopped = false;
 
   constructor(opts: TrayHealthManagerOptions) {
-    this.isAutoStart = opts.isAutoStart;
     this.getTooltip = opts.getTooltip;
     this.onSyncTray = opts.onSyncTray;
     this.onHealed = opts.onHealed;
@@ -343,14 +111,13 @@ export class TrayHealthManager {
     this.targetPid = opts.targetPid ?? process.pid;
     this.iconUid = opts.iconUid ?? ELECTRON_FIRST_TRAY_UID;
     this.probeRunner = opts.probeRunner ?? probeAndHealWindowsTray;
-    this.isPidAlive = opts.isPidAlive ?? isPidAliveFast;
-    this.getCachedProcessSnapshot =
-      opts.getCachedProcessSnapshot ?? getCachedRunningProcessesSnapshot;
-    this.initialDelayMs = opts.initialDelayMs ?? (this.isAutoStart ? 600 : 1200);
+    this.checkPidAlive = opts.isPidAlive ?? isPidAliveFast;
+    this.getCachedProcessSnapshot = opts.getCachedProcessSnapshot ?? getCachedRunningProcessesSnapshot;
+    this.initialDelayMs = opts.initialDelayMs ?? (opts.isAutoStart ? 600 : 1200);
     this.retryDelaysMs = opts.retryDelaysMs ?? STARTUP_RETRY_DELAYS_MS;
-    this.exhaustedPollIntervalMs = opts.exhaustedPollIntervalMs ?? EXHAUSTED_FALLBACK_POLL_MS;
-    this.continuityIntervalMs = opts.continuityIntervalMs ?? CONTINUITY_CHECK_INTERVAL_MS;
-    this.hideVerifyCooldownMs = opts.hideVerifyCooldownMs ?? HIDE_TO_TRAY_VERIFY_COOLDOWN_MS;
+    this.exhaustedPollIntervalMs = opts.exhaustedPollIntervalMs ?? 60000;
+    this.continuityIntervalMs = opts.continuityIntervalMs ?? 5000;
+    this.hideVerifyCooldownMs = opts.hideVerifyCooldownMs ?? 15000;
   }
 
   public start(): void {
@@ -360,11 +127,8 @@ export class TrayHealthManager {
     this.inExhaustedSlowPoll = false;
     this.pendingRecheck = false;
     this.scheduleRetry(this.initialDelayMs);
-
     if (!this.continuityTimer && this.continuityIntervalMs > 0) {
-      this.continuityTimer = setInterval(() => {
-        this.checkContinuityFast();
-      }, this.continuityIntervalMs);
+      this.continuityTimer = setInterval(() => this.checkContinuityFast(), this.continuityIntervalMs);
       this.continuityTimer.unref?.();
     }
   }
@@ -374,47 +138,22 @@ export class TrayHealthManager {
     this.pendingRecheck = false;
     this.inExhaustedSlowPoll = false;
     this.clearRetryTimer();
-    if (this.continuityTimer) {
-      clearInterval(this.continuityTimer);
-      this.continuityTimer = null;
-    }
-    if (this.activeChild) {
-      try {
-        this.activeChild.kill();
-      } catch {
-        // ignore child cleanup failure
-      }
-      this.activeChild = null;
-    }
+    if (this.continuityTimer) { clearInterval(this.continuityTimer); this.continuityTimer = null; }
+    if (this.activeChild) { try { this.activeChild.kill(); } catch { /* ignore */ } this.activeChild = null; }
   }
 
-  public getVerifiedExplorerPid(): number | null {
-    return this.verifiedExplorerPid;
-  }
+  public getVerifiedExplorerPid(): number | null { return this.verifiedExplorerPid; }
 
   public checkContinuityFast(): void {
     if (this.stopped || process.platform !== 'win32') return;
-
     const snapshot = this.getCachedProcessSnapshot();
-
     if (this.verifiedExplorerPid !== null) {
       const pid = this.verifiedExplorerPid;
-      let explorerGone = !this.isPidAlive(pid);
-
+      let explorerGone = !this.checkPidAlive(pid);
       if (
-        !explorerGone &&
-        snapshot &&
-        snapshot.entries.length > 0 &&
-        snapshot.readAt >= this.verifiedAtLeastSnapshotTime
-      ) {
-        const matchedExplorer = snapshot.entries.some(
-          (p) => p.pid === pid && p.imageName.toLowerCase() === 'explorer.exe'
-        );
-        if (!matchedExplorer) {
-          explorerGone = true;
-        }
-      }
-
+        !explorerGone && snapshot && snapshot.entries.length > 0 && snapshot.readAt >= this.verifiedAtLeastSnapshotTime &&
+        !snapshot.entries.some((p) => p.pid === pid && p.imageName.toLowerCase() === 'explorer.exe')
+      ) explorerGone = true;
       if (explorerGone) {
         this.verifiedExplorerPid = null;
         this.recoveringFromFailure = true;
@@ -426,15 +165,9 @@ export class TrayHealthManager {
     }
 
     if (snapshot) {
-      const sig = this.computeExplorerSignature(snapshot.entries);
-      const prevSig = this.lastSeenExplorerSignature;
+      const sig = this.computeExplorerSignature(snapshot.entries), prevSig = this.lastSeenExplorerSignature;
       this.lastSeenExplorerSignature = sig;
-
-      if (
-        sig &&
-        sig !== prevSig &&
-        (this.inExhaustedSlowPoll || (!this.retryTimer && !this.checkInFlight))
-      ) {
+      if (sig && sig !== prevSig && (this.inExhaustedSlowPoll || (!this.retryTimer && !this.checkInFlight))) {
         this.retryAttempt = 0;
         this.inExhaustedSlowPoll = false;
         void this.triggerCheckNow();
@@ -448,46 +181,24 @@ export class TrayHealthManager {
     if (this.verifiedExplorerPid === null) {
       this.retryAttempt = 0;
       this.inExhaustedSlowPoll = false;
-      void this.triggerCheckNow();
-      return;
+      return void this.triggerCheckNow();
     }
-    if (Date.now() - this.lastVerifiedAt >= this.hideVerifyCooldownMs) {
-      void this.triggerCheckNow();
-    }
+    if (Date.now() - this.lastVerifiedAt >= this.hideVerifyCooldownMs) void this.triggerCheckNow();
   }
 
   public triggerCheckNow(): Promise<TrayWin32ProbeResult> {
-    if (this.checkInFlight) {
-      this.pendingRecheck = true;
-      return this.checkInFlight;
-    }
+    if (this.checkInFlight) { this.pendingRecheck = true; return this.checkInFlight; }
     this.clearRetryTimer();
     this.inExhaustedSlowPoll = false;
-
     const runLoop = async (): Promise<TrayWin32ProbeResult> => {
-      let lastRes: TrayWin32ProbeResult = {
-        probeOk: false,
-        desktopInteractive: false,
-        taskbarReady: false,
-        explorerPid: 0,
-        shellTrayHwnd: '0',
-        hostFound: false,
-        iconAlive: false,
-        healed: false,
-      };
+      let lastRes: TrayWin32ProbeResult = { ...FALLBACK_PROBE_RESULT };
       do {
         this.pendingRecheck = false;
         lastRes = await this.executeSingleCheckOnce();
       } while (!this.stopped && this.pendingRecheck);
       return lastRes;
     };
-
-    const runPromise = runLoop().finally(() => {
-      if (this.checkInFlight === runPromise) {
-        this.checkInFlight = null;
-      }
-    });
-
+    const runPromise = runLoop().finally(() => { if (this.checkInFlight === runPromise) this.checkInFlight = null; });
     this.checkInFlight = runPromise;
     return runPromise;
   }
@@ -495,43 +206,16 @@ export class TrayHealthManager {
   private async executeSingleCheckOnce(): Promise<TrayWin32ProbeResult> {
     const probeStartedAt = Date.now();
     let res: TrayWin32ProbeResult;
-    try {
-      res = await this.probeRunner(
-        this.targetPid,
-        this.iconUid,
-        this.getTooltip(),
-        (child) => {
-          this.activeChild = child;
-        }
-      );
-    } catch {
-      res = {
-        probeOk: false,
-        desktopInteractive: false,
-        taskbarReady: false,
-        explorerPid: 0,
-        shellTrayHwnd: '0',
-        hostFound: false,
-        iconAlive: false,
-        healed: false,
-      };
-    } finally {
-      this.activeChild = null;
-    }
+    try { res = await this.probeRunner(this.targetPid, this.iconUid, this.getTooltip(), (child) => { this.activeChild = child; }); }
+    catch { res = { ...FALLBACK_PROBE_RESULT }; }
+    finally { this.activeChild = null; }
 
-    if (this.stopped) {
-      return res;
-    }
-
+    if (this.stopped) return res;
     const snapNow = this.getCachedProcessSnapshot();
-    if (snapNow) {
-      this.lastSeenExplorerSignature = this.computeExplorerSignature(snapNow.entries);
-    }
+    if (snapNow) this.lastSeenExplorerSignature = this.computeExplorerSignature(snapNow.entries);
 
     if (this.pendingRecheck) {
-      if (res.healed || (!res.iconAlive && res.probeOk)) {
-        this.recoveringFromFailure = true;
-      }
+      if (res.healed || (!res.iconAlive && res.probeOk)) this.recoveringFromFailure = true;
       return res;
     }
 
@@ -545,70 +229,40 @@ export class TrayHealthManager {
       this.inExhaustedSlowPoll = false;
       this.retryAttempt = 0;
       this.clearRetryTimer();
-
       try {
         this.onSyncTray(effectiveHealed);
-        if (effectiveHealed) {
-          this.onHealed?.(res.explorerPid);
-        }
-      } catch (err) {
-        console.warn('[TrayHealth] onSyncTray/onHealed callback error:', err);
-      }
+        if (effectiveHealed) this.onHealed?.(res.explorerPid);
+      } catch (err) { console.warn('[TrayHealth] onSyncTray/onHealed callback error:', err); }
       return res;
     }
 
     this.verifiedExplorerPid = null;
-    if (res.probeOk) {
-      this.recoveringFromFailure = true;
-    }
-
+    if (res.probeOk) this.recoveringFromFailure = true;
     if (this.retryAttempt < this.retryDelaysMs.length) {
-      const delayMs = this.retryDelaysMs[this.retryAttempt++];
-      this.scheduleRetry(delayMs);
+      this.scheduleRetry(this.retryDelaysMs[this.retryAttempt++]);
       return res;
     }
-
     if (!this.hasEverVerified && !this.startupExhaustedNotified) {
       this.startupExhaustedNotified = true;
-      try {
-        this.onStartupRetriesExhausted?.(res);
-      } catch (err) {
-        console.warn('[TrayHealth] onStartupRetriesExhausted callback error:', err);
-      }
+      try { this.onStartupRetriesExhausted?.(res); } catch (err) { console.warn('[TrayHealth] onStartupRetriesExhausted callback error:', err); }
     }
-
     if (this.exhaustedPollIntervalMs > 0 && res.probeOk) {
       this.inExhaustedSlowPoll = true;
       this.scheduleRetry(this.exhaustedPollIntervalMs);
     }
-
     return res;
   }
 
   private computeExplorerSignature(procs: RunningProcEntry[]): string {
-    return procs
-      .filter((p) => p.imageName.toLowerCase() === 'explorer.exe')
-      .map((p) => p.pid)
-      .sort((a, b) => a - b)
-      .join(',');
+    return procs.filter((p) => p.imageName.toLowerCase() === 'explorer.exe').map((p) => p.pid).sort((a, b) => a - b).join(',');
   }
 
   private scheduleRetry(delayMs: number): void {
     if (this.stopped) return;
     this.clearRetryTimer();
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      if (!this.stopped) {
-        void this.triggerCheckNow();
-      }
-    }, delayMs);
+    this.retryTimer = setTimeout(() => { this.retryTimer = null; if (!this.stopped) void this.triggerCheckNow(); }, delayMs);
     this.retryTimer.unref?.();
   }
 
-  private clearRetryTimer(): void {
-    if (this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-  }
+  private clearRetryTimer(): void { if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; } }
 }

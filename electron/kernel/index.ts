@@ -1,9 +1,8 @@
 export {
+  type KernelLease,
   PortOwnershipError,
   PortOwnershipLookupError,
-  verifyCore,
-  type KernelLease,
   type SavedChannel,
-} from './kernelTypes';
-export { PrivateKernel } from './privateKernel';
-export { PrivateProxyService } from './privateProxyService';
+  verifyCore,
+} from './kernelConfig';
+export { PrivateKernel, PrivateProxyService } from './privateKernel';

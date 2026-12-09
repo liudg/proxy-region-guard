@@ -1,13 +1,9 @@
 import React, { Suspense } from 'react';
 import ReactDOM from 'react-dom/client';
-import './styles.css';
+import './styles/base.css';
 
-const MainDashboard = React.lazy(() =>
-  import('./components/MainDashboard').then((m) => ({ default: m.MainDashboard }))
-);
-const AlertPopup = React.lazy(() =>
-  import('./components/AlertPopup').then((m) => ({ default: m.AlertPopup }))
-);
+const MainDashboard = React.lazy(() => import('./components/MainDashboard').then((m) => ({ default: m.MainDashboard })));
+const AlertPopup = React.lazy(() => import('./components/AlertPopup').then((m) => ({ default: m.AlertPopup })));
 
 const isAlertRoute = window.location.hash.includes('alert');
 if (isAlertRoute) {

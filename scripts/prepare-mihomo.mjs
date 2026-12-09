@@ -9,23 +9,15 @@ const release = JSON.parse(fs.readFileSync(path.join(root, 'resources/mihomo-rel
 const directory = path.join(root, 'resources/mihomo');
 const archive = path.join(directory, `mihomo-${release.version}.zip`);
 const hash = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const resolveWindowsPowerShellExe = () => {
-  const sysRoot = process.env.SystemRoot || process.env.WINDIR;
-  if (sysRoot) {
-    const candidate = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return 'powershell.exe';
-};
-const buildCleanPowerShellEnv = (extra) => {
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')
-  );
-  return { ...env, ...extra };
-};
+const psExe = (() => {
+  const sys = process.env.SystemRoot || process.env.WINDIR;
+  const cand = sys ? path.join(sys, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : '';
+  return cand && fs.existsSync(cand) ? cand : 'powershell.exe';
+})();
+const cleanEnv = (extra) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')), ...extra });
+
 fs.mkdirSync(directory, { recursive: true });
-const executable = path.join(directory, 'guard-mihomo.exe');
-const manifestPath = path.join(directory, 'manifest.json');
+const executable = path.join(directory, 'guard-mihomo.exe'), manifestPath = path.join(directory, 'manifest.json');
 if (fs.existsSync(executable) && fs.existsSync(manifestPath)) {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   if (manifest.version === release.version && manifest.sha256 === hash(executable)) {
@@ -43,30 +35,13 @@ if (!fs.existsSync(archive) || hash(archive) !== release.archiveSha256) {
 const extracted = path.join(directory, 'extracted');
 fs.rmSync(extracted, { recursive: true, force: true });
 try {
-  execFileSync(
-    resolveWindowsPowerShellExe(),
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      [
-        '$ErrorActionPreference = "Stop"',
-        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-        '[System.IO.Compression.ZipFile]::ExtractToDirectory($env:GUARD_CORE_ARCHIVE, $env:GUARD_CORE_EXTRACT, [System.Text.Encoding]::UTF8)',
-      ].join('; '),
-    ],
-    {
-      windowsHide: true,
-      env: buildCleanPowerShellEnv({ GUARD_CORE_ARCHIVE: archive, GUARD_CORE_EXTRACT: extracted }),
-    }
-  );
-  const executables = fs
-    .readdirSync(extracted, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.exe'))
-    .map((entry) => entry.name);
-  if (executables.length !== 1) throw new Error('Mihomo 压缩包必须包含唯一内核程序');
-  fs.copyFileSync(path.join(extracted, executables[0]), executable);
-  fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({ version: release.version, sha256: hash(executable) }, null, 2));
+  execFileSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:GUARD_CORE_ARCHIVE, $env:GUARD_CORE_EXTRACT, [System.Text.Encoding]::UTF8)'], {
+    windowsHide: true, env: cleanEnv({ GUARD_CORE_ARCHIVE: archive, GUARD_CORE_EXTRACT: extracted }),
+  });
+  const exes = fs.readdirSync(extracted, { withFileTypes: true }).filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.exe')).map((e) => e.name);
+  if (exes.length !== 1) throw new Error('Mihomo 压缩包必须包含唯一内核程序');
+  fs.copyFileSync(path.join(extracted, exes[0]), executable);
+  fs.writeFileSync(manifestPath, JSON.stringify({ version: release.version, sha256: hash(executable) }, null, 2));
 } finally {
   fs.rmSync(extracted, { recursive: true, force: true });
 }
