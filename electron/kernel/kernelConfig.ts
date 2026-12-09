@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import * as dgram from 'node:dgram';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
@@ -47,20 +48,47 @@ export function isKernelPidAlive(pid: number): boolean {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
 }
 
-export async function allocateFreeLoopbackPort(excludePorts: Set<number>): Promise<number> {
-  for (let attempt = 0; attempt < 16; attempt++) {
-    const port = await new Promise<number>((resolve, reject) => {
-      const srv = net.createServer();
-      srv.unref();
-      srv.once('error', reject);
-      srv.listen(0, '127.0.0.1', () => {
-        const addr = srv.address(), bound = addr && typeof addr !== 'string' ? addr.port : 0;
-        srv.close(() => (bound > 0 ? resolve(bound) : reject(new Error('无法分配私有内核内部回环端口'))));
+export function isLoopbackUdpPortBindable(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const udp = dgram.createSocket({ type: 'udp4', reuseAddr: false });
+    udp.unref();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      try { udp.close(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    udp.once('error', () => finish(false));
+    try { udp.bind({ address: '127.0.0.1', port, exclusive: true }, () => finish(true)); }
+    catch { finish(false); }
+  });
+}
+
+export async function allocateFreeLoopbackPort(excludePorts: Set<number> = new Set()): Promise<number> {
+  const heldRejects: net.Server[] = [];
+  try {
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const { srv, port } = await new Promise<{ srv: net.Server; port: number }>((resolve, reject) => {
+        const s = net.createServer();
+        s.unref();
+        s.once('error', reject);
+        s.listen(0, '127.0.0.1', () => {
+          const addr = s.address(), bound = addr && typeof addr !== 'string' ? addr.port : 0;
+          if (bound > 0) resolve({ srv: s, port: bound });
+          else s.close(() => reject(new Error('无法分配私有内核内部回环端口')));
+        });
       });
-    });
-    if (!excludePorts.has(port)) return port;
+      if (!excludePorts.has(port) && (await isLoopbackUdpPortBindable(port))) {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+        return port;
+      }
+      heldRejects.push(srv);
+    }
+    throw new Error('无法为私有内核分配同时支持 TCP 与 UDP 的可用回环端口');
+  } finally {
+    await Promise.all(heldRejects.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
   }
-  throw new Error('无法为私有内核分配可用的内部回环端口');
 }
 
 export async function verifyKernelProcessIdentity(directory: string, executable: string, lease: Pick<KernelLease, 'pid' | 'revision'>): Promise<void> {

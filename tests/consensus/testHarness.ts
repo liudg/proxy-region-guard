@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as yaml from 'js-yaml';
 import { MihomoEndpoint, mihomoRequest, SubscriptionCatalog } from '../../electron/clash';
-import { PrivateProxyService } from '../../electron/kernel';
+import { allocateFreeLoopbackPort, PrivateProxyService } from '../../electron/kernel';
 import { TraceEndpoint } from '../../electron/probe';
 
 assert.ok(process.env.GUARD_TEST_DATA);
@@ -35,11 +35,18 @@ export async function listen(server: net.Server, host = '127.0.0.1'): Promise<nu
 export const closeServer = (srv?: { listening?: boolean; close(cb: (err?: Error) => void): unknown } | null): Promise<void> =>
   !srv || srv.listening === false ? Promise.resolve() : new Promise((resolve) => srv.close(() => resolve()));
 
+const recentAllocatedPorts = new Set<number>();
+let portAllocChain: Promise<void> = Promise.resolve();
 export async function freePort(): Promise<number> {
-  const srv = net.createServer();
-  const port = await listen(srv, '127.0.0.1');
-  await closeServer(srv);
-  return port;
+  let allocated = 0;
+  const next = portAllocChain.then(async () => {
+    if (recentAllocatedPorts.size > 256) recentAllocatedPorts.clear();
+    allocated = await allocateFreeLoopbackPort(recentAllocatedPorts);
+    recentAllocatedPorts.add(allocated);
+  });
+  portAllocChain = next.catch(() => undefined);
+  await next;
+  return allocated;
 }
 
 export async function assertPortReleased(port: number): Promise<void> {

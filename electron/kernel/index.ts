@@ -1,4 +1,6 @@
 export {
+  allocateFreeLoopbackPort,
+  isLoopbackUdpPortBindable,
   type KernelLease,
   PortOwnershipError,
   PortOwnershipLookupError,

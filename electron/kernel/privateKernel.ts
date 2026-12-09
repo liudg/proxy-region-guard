@@ -11,9 +11,9 @@ import { extractSnapshotTransportHosts, isLocalPortListening, MihomoEndpoint, mi
 import { canonicalizeWinFsPathLower } from '../system';
 import {
   allocateFreeLoopbackPort, atomicWriteJsonSync, buildMihomoKernelConfig, errorText, getEffectiveMihomoPort,
-  getLocalPortOwnerPids, isKernelPidAlive, KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES, PortOwnershipError,
-  PortOwnershipLookupError, prepareKernelRevision, probeChannelForwarding, resolveKernelIpv4ViaDoh, SavedChannel,
-  validateSavedChannel, verifyCore, verifyKernelProcessIdentity,
+  getLocalPortOwnerPids, isKernelPidAlive, isLoopbackUdpPortBindable, KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES,
+  PortOwnershipError, PortOwnershipLookupError, prepareKernelRevision, probeChannelForwarding, resolveKernelIpv4ViaDoh,
+  SavedChannel, validateSavedChannel, verifyCore, verifyKernelProcessIdentity,
 } from './kernelConfig';
 
 const REQUIRED_NON_CLAUDE_REJECTS = NON_CLAUDE_CHANNEL_REJECT_RULES.map((r) => r.split(',')[1].trim().toLowerCase());
@@ -685,10 +685,22 @@ export class PrivateKernel extends EventEmitter {
 
   private async startProcess(preparedEndpoint?: MihomoEndpoint, skipForwardingProbe = false): Promise<void> {
     if (this.stopped || !this.saved) throw new Error('私有内核管理已停止');
-    const saved = this.saved, mihomoPort = getEffectiveMihomoPort(saved);
+    let saved = this.saved, mihomoPort = getEffectiveMihomoPort(saved);
     if (!mihomoPort) throw new Error('私有内核监听端口无效');
     const bridgeHolding = Boolean(saved.ipv4Only && this.ipv4Bridge?.isListening() && this.ipv4Bridge.getPort() === saved.port);
     if (!bridgeHolding && (await isLocalPortListening(saved.port))) throw new Error(`专属端口 ${saved.port} 已被其他进程占用`);
+    if (saved.ipv4Only && !preparedEndpoint && ((await isLocalPortListening(mihomoPort)) || !(await isLoopbackUdpPortBindable(mihomoPort)))) {
+      const nextInternal = await allocateFreeLoopbackPort(new Set([saved.port, mihomoPort]));
+      saved = { ...saved, internalPort: nextInternal };
+      this.saved = saved;
+      mihomoPort = nextInternal;
+      const curFile = path.join(this.directory, 'current.json');
+      if (fs.existsSync(curFile)) {
+        try {
+          if ((JSON.parse(fs.readFileSync(curFile, 'utf8')) as SavedChannel)?.revision === saved.revision) atomicWriteJsonSync(curFile, saved);
+        } catch { /* ignore */ }
+      }
+    }
     if (saved.ipv4Only && (await isLocalPortListening(mihomoPort))) throw new Error(`私有内核内部端口 ${mihomoPort} 已被其他进程占用`);
 
     const endpoint = preparedEndpoint || (await prepareKernelRevision(this.channel, this.directory, this.executable, saved));
@@ -754,6 +766,11 @@ export class PrivateKernel extends EventEmitter {
         catch (error) {
           if (this.stopped || startupSig.aborted) throw Object.assign(new Error('私有内核启动已取消'), { name: 'AbortError' });
           lastError = error;
+          const bootTail = readBootLogTail();
+          if (bootTail.includes('forbidden by its access permissions')) {
+            lastError = new Error(`私有内核专属监听未就绪：端口 ${mihomoPort} 被 Windows 系统保留端口范围占用，请更换其他端口（内核日志：${bootTail}）`);
+            break;
+          }
           const rebindGapMs = rebindCount === 0 ? 3000 : 4000;
           if (rebindCount < 3 && Date.now() - lastRebindAt >= rebindGapMs && this.lease && !(error instanceof PortOwnershipError) && !(await isLocalPortListening(mihomoPort, 300, startupSig))) {
             const pipeReady = await mihomoRequest(this.lease.endpoint, '/configs', 'GET', undefined, startupSig, 1000).then(() => true, () => false);
