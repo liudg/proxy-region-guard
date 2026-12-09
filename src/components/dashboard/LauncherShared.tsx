@@ -1,7 +1,11 @@
 import React, { useEffect } from 'react';
-import { AlertTriangle, Check, FolderOpen, ShieldAlert } from 'lucide-react';
+import {
+  AlertTriangle, Ban, Check, CheckCircle2, Clock, Copy, FolderOpen, Lock, RefreshCw, ShieldAlert, XCircle,
+} from 'lucide-react';
 import { ClashRuntimeInfo, CliCommandStatusItem } from '../../shared/types';
+import { CountryFlag } from '../CountryFlag';
 import { FeedbackMessage } from './dashboardTypes';
+import { CheckItemState, HeroStatusModel, StatusTone } from './launcherStatusModel';
 
 export const FeedbackBanner: React.FC<{ feedback: FeedbackMessage | null; className?: string }> = ({ feedback, className = '' }) =>
   feedback ? (
@@ -33,10 +37,11 @@ export const ConfirmAlertDialog: React.FC<{
   message: string;
   confirmLabel: string;
   destructive?: boolean;
+  confirmTone?: 'danger' | 'warn' | 'primary';
   disabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
-}> = ({ open, title, message, confirmLabel, destructive = true, disabled, onConfirm, onCancel }) => {
+}> = ({ open, title, message, confirmLabel, destructive = true, confirmTone, disabled, onConfirm, onCancel }) => {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !disabled) onCancel(); };
@@ -45,6 +50,8 @@ export const ConfirmAlertDialog: React.FC<{
   }, [open, disabled, onCancel]);
 
   if (!open) return null;
+  const resolvedTone = confirmTone ?? (destructive ? 'danger' : 'primary');
+  const confirmBtnClass = resolvedTone === 'danger' ? 'mac-btn-danger' : resolvedTone === 'warn' ? 'mac-btn-warn' : 'mac-btn-primary';
   return (
     <div className="mac-sheet-mask center" onMouseDown={(e) => { if (e.target === e.currentTarget && !disabled) onCancel(); }}>
       <div className="mac-alert-dialog" role="alertdialog" aria-modal="true">
@@ -54,7 +61,7 @@ export const ConfirmAlertDialog: React.FC<{
           <button type="button" className="mac-btn mac-btn-secondary" disabled={disabled} onClick={onCancel}>取消</button>
           <button
             type="button"
-            className={`mac-btn ${destructive ? 'mac-btn-danger' : 'mac-btn-primary'}`}
+            className={`mac-btn ${confirmBtnClass}`}
             disabled={disabled}
             onClick={onConfirm}
           >
@@ -65,6 +72,85 @@ export const ConfirmAlertDialog: React.FC<{
     </div>
   );
 };
+
+function renderBadgeIcon(tone: StatusTone): React.ReactNode {
+  if (tone === 'ok') return <CheckCircle2 size={12} />;
+  if (tone === 'warn') return <AlertTriangle size={12} />;
+  if (tone === 'err') return <Ban size={12} />;
+  if (tone === 'checking') return <RefreshCw size={11} className="spin" />;
+  return <Lock size={11} />;
+}
+
+function renderCheckIcon(state: CheckItemState): React.ReactNode {
+  if (state === 'ok') return <CheckCircle2 size={13} className="mac-check-icon is-ok" />;
+  if (state === 'warn') return <AlertTriangle size={13} className="mac-check-icon is-warn" />;
+  if (state === 'err') return <XCircle size={13} className="mac-check-icon is-err" />;
+  if (state === 'checking') return <RefreshCw size={12} className="mac-check-icon is-checking spin" />;
+  return <span className="mac-check-dot-muted" aria-hidden="true" />;
+}
+
+export const StatusHeroCard: React.FC<{
+  model: HeroStatusModel;
+  brandIcon: React.ReactNode;
+  copiedIp: boolean;
+  onCopyIp?: () => void;
+  action: React.ReactNode;
+}> = ({ model, brandIcon, copiedIp, onCopyIp, action }) => (
+  <section className={`mac-status-card tone-${model.tone}`}>
+    <div className="mac-status-main">
+      <div className="mac-status-left">
+        <div className={`mac-hero-badge tone-${model.tone}`}>
+          {model.iconKind === 'fluctuate' ? (
+            <Clock size={18} />
+          ) : model.iconKind === 'checking' ? (
+            <RefreshCw size={17} className="spin" />
+          ) : model.iconKind === 'error' ? (
+            <AlertTriangle size={18} />
+          ) : model.iconKind === 'flag' && model.flagCode ? (
+            <CountryFlag code={model.flagCode} size="md" />
+          ) : (
+            brandIcon
+          )}
+        </div>
+        <div className="mac-status-copy">
+          <div className="mac-status-meta">
+            <span className={`mac-status-badge tone-${model.tone}`}>
+              {renderBadgeIcon(model.tone)}
+              <span>{model.badgeText}</span>
+            </span>
+            {model.exitIp && (
+              <button
+                type="button"
+                className={`mac-ip-pill tnum ${model.exitIpLocked ? 'is-locked' : ''}`}
+                onClick={onCopyIp}
+                title={copiedIp ? '已复制出口 IP' : `${model.exitIpLocked ? '已锁定出口 IP：' : '当前出口 IP：'}${model.exitIp}（点击复制）`}
+              >
+                {model.exitIpLocked && <Lock size={10} />}
+                <span className="ellipsis">{model.exitIp}</span>
+                {copiedIp ? <Check size={10} className="mac-ip-copied" /> : <Copy size={10} className="mac-ip-copy-icon" />}
+              </button>
+            )}
+          </div>
+          <div className="mac-status-title">{model.title}</div>
+          <div className="mac-status-desc tnum">{model.description}</div>
+        </div>
+      </div>
+      {action && <div className="mac-status-action">{action}</div>}
+    </div>
+
+    <div className="mac-check-strip">
+      {model.checks.map((item) => (
+        <div className={`mac-check-cell state-${item.state}`} key={item.key} title={item.title || `${item.key}：${item.value}`}>
+          <div className="mac-check-label">
+            {renderCheckIcon(item.state)}
+            <span className="ellipsis">{item.key}</span>
+          </div>
+          <div className={`mac-check-value ellipsis tnum state-${item.state}`}>{item.value}</div>
+        </div>
+      ))}
+    </div>
+  </section>
+);
 
 export const ClashPrerequisiteNotices: React.FC<{
   clashInfo: ClashRuntimeInfo;

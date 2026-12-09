@@ -5,6 +5,7 @@ import { AntigravityLauncherPane } from './dashboard/AntigravityLauncherPane';
 import { ClaudeLauncherPane } from './dashboard/ClaudeLauncherPane';
 import { DashboardToolbar } from './dashboard/DashboardHeader';
 import { ConfirmAlertDialog, FeedbackBanner } from './dashboard/LauncherShared';
+import { describeAntigravityGoogleIssue } from './dashboard/launcherStatusModel';
 import { SettingsPane } from './dashboard/SettingsPane';
 import { UpdateModalDialog } from './dashboard/UpdateWidgets';
 import { useDashboardController } from './dashboard/useDashboardController';
@@ -71,17 +72,29 @@ export const MainDashboard: React.FC = () => {
         }
     : null;
 
-  const agConfirmInfo: { title: string; message: string; confirmLabel: string } | null = ctrl.pendingAgConfirm
+  const agGoogleIssueForConfirm = describeAntigravityGoogleIssue(state.antigravityState.nodeProbe, {
+    isRestart: ctrl.pendingAgConfirm === 'risky-restart',
+  });
+  const agConfirmInfo: { title: string; message: string; confirmLabel: string; confirmTone: 'danger' | 'warn' | 'primary' } | null = ctrl.pendingAgConfirm
     ? ctrl.pendingAgConfirm === 'restart'
       ? {
           title: '重启 Antigravity？',
           message: '将先关闭当前 Antigravity 窗口并以所选固定线路重新打开，请先保存未保存的内容。',
           confirmLabel: '重启',
+          confirmTone: 'primary',
+        }
+      : ctrl.pendingAgConfirm === 'risky-launch' || ctrl.pendingAgConfirm === 'risky-restart'
+      ? {
+          title: agGoogleIssueForConfirm?.confirmTitle || (ctrl.pendingAgConfirm === 'risky-restart' ? '仍要使用受限线路重启？' : '仍要使用受限线路启动？'),
+          message: agGoogleIssueForConfirm?.confirmMessage || '当前线路存在 Google 地区受限风险，建议更换线路后再启动。确认仍要继续吗？',
+          confirmLabel: ctrl.pendingAgConfirm === 'risky-restart' ? '仍要重启' : '仍要启动',
+          confirmTone: 'warn',
         }
       : {
           title: '关闭 Antigravity？',
           message: '将关闭当前运行中的 Antigravity，请先保存未保存的内容。',
           confirmLabel: '关闭',
+          confirmTone: 'danger',
         }
     : null;
 
@@ -139,15 +152,17 @@ export const MainDashboard: React.FC = () => {
             state={state}
             isSwitchingNode={ctrl.isSwitchingNode}
             isLaunchingClaude={ctrl.isLaunchingClaude}
+            isRestartingKernel={ctrl.isRestartingKernel === 'claude'}
             isRefreshingCli={ctrl.isRefreshingCli}
             isUpdatingCli={ctrl.isUpdatingCli}
             isActionBusy={ctrl.isActionBusy}
-            claudeVerificationError={ctrl.claudeVerificationError}
-            claudeFallbackDetectedCode={ctrl.claudeFallbackDetectedCode}
+            copiedClaudeIp={ctrl.copiedClaudeIp}
             claudeFeedback={ctrl.claudeFeedback}
             onState={ctrl.setState}
             onOpenNodePicker={() => ctrl.setNodePickerChannel('claude')}
             onProbeNode={() => void window.guardAPI.probeClaudeNode('手动重测线路').then(ctrl.setState).catch((e) => ctrl.notifyError(e, 'claude'))}
+            onRestartKernel={() => void ctrl.handleRestartPrivateKernel('claude')}
+            onCopyClaudeIp={ctrl.handleCopyClaudeIp}
             onSyncLocaleFromClaude={() => void ctrl.handleSyncLocaleFromClaude()}
             onLaunchClaude={() => void ctrl.handleLaunchClaude()}
             onTerminateClaude={ctrl.handleTerminateClaude}
@@ -162,13 +177,18 @@ export const MainDashboard: React.FC = () => {
             state={state}
             isSwitchingAgNode={ctrl.isSwitchingAgNode}
             isLaunchingAg={ctrl.isLaunchingAg}
+            isRestartingKernel={ctrl.isRestartingKernel === 'antigravity'}
             isRefreshingCli={ctrl.isRefreshingCli}
             isUpdatingCli={ctrl.isUpdatingCli}
+            copiedAgIp={ctrl.copiedAgIp}
             agFeedback={ctrl.agFeedback}
             onState={ctrl.setState}
             onOpenNodePicker={() => ctrl.setNodePickerChannel('antigravity')}
             onProbeNode={() => void window.guardAPI.probeAntigravityNode().then(ctrl.setState).catch((e) => ctrl.notifyError(e, 'ag'))}
+            onRestartKernel={() => void ctrl.handleRestartPrivateKernel('antigravity')}
+            onCopyAgIp={ctrl.handleCopyAgIp}
             onLaunch={ctrl.handleLaunchAntigravity}
+            onRiskyLaunch={ctrl.handleRiskyLaunchAntigravity}
             onTerminate={ctrl.handleTerminateAntigravity}
             onRefreshCliState={() => void ctrl.handleRefreshCliState('ag')}
             onToggleAntigravityCli={(en) => void ctrl.handleToggleAntigravityCli(en)}
@@ -249,9 +269,9 @@ export const MainDashboard: React.FC = () => {
         title={agConfirmInfo?.title || ''}
         message={agConfirmInfo?.message || ''}
         confirmLabel={agConfirmInfo?.confirmLabel || '确认'}
-        destructive={ctrl.pendingAgConfirm === 'kill'}
+        confirmTone={agConfirmInfo?.confirmTone}
         disabled={ctrl.isLaunchingAg || ctrl.isActionBusy}
-        onConfirm={() => void (ctrl.pendingAgConfirm === 'restart' ? ctrl.executeLaunchAntigravity() : ctrl.executeTerminateAntigravity())}
+        onConfirm={() => void (ctrl.pendingAgConfirm === 'kill' ? ctrl.executeTerminateAntigravity() : ctrl.executeLaunchAntigravity())}
         onCancel={() => ctrl.setPendingAgConfirm(null)}
       />
 

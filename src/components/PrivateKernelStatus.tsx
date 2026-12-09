@@ -7,8 +7,9 @@ export const PrivateKernelStatus: React.FC<{
   channel: PrivateChannelId;
   state: PrivateChannelState;
   hasActiveSessions?: boolean;
+  hidePhaseNotices?: boolean;
   onState: (snapshot: AppStateSnapshot) => void;
-}> = React.memo(({ channel, state, hasActiveSessions = false, onState }) => {
+}> = React.memo(({ channel, state, hasActiveSessions = false, hidePhaseNotices = false, onState }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<boolean | null>(null);
@@ -29,29 +30,29 @@ export const PrivateKernelStatus: React.FC<{
 
   const trigger = (update: boolean) => (channel === 'claude' && hasActiveSessions ? setPendingUpdate(update) : void execute(update));
 
-  const combinedErr = error || state.error || state.verificationError;
+  const showTransition = !hidePhaseNotices && (state.phase === 'starting' || state.phase === 'recovering');
+  const combinedErr = hidePhaseNotices ? error : (error || state.error || state.verificationError);
+  const showError = Boolean(combinedErr) || (!hidePhaseNotices && state.phase === 'error');
   const needsNotice =
-    state.phase === 'starting' ||
-    state.phase === 'recovering' ||
-    state.phase === 'error' ||
+    showTransition ||
+    showError ||
     state.sourceStatus === 'changed' ||
     (state.sourceStatus === 'missing' && Boolean(state.nodeName)) ||
     (state.sourceStatus === 'unknown' && Boolean(state.sourceError)) ||
-    Boolean(combinedErr) ||
     pendingUpdate !== null;
 
   if (!needsNotice) return null;
 
   return (
-    <div className={`mac-kernel-notice ${combinedErr || state.phase === 'error' ? 'is-err' : ''}`}>
-      {(state.phase === 'starting' || state.phase === 'recovering') && (
+    <div className={`mac-kernel-notice ${showError ? 'is-err' : ''}`}>
+      {showTransition && (
         <div className="mac-kernel-row">
           <RefreshCw size={13} className="spin" />
           <span>{state.phase === 'starting' ? '正在连接所选线路…' : `线路短暂断开，正在自动重连（${state.restartAttempts}/3）…`}</span>
         </div>
       )}
 
-      {(state.phase === 'error' || combinedErr) && (
+      {showError && (
         <div className="mac-kernel-row">
           <AlertTriangle size={13} className="mac-kernel-err-icon" />
           <span className="mac-kernel-err-text">{combinedErr || '线路服务未能正常连接'}</span>

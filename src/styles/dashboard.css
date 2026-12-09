@@ -146,9 +146,9 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 20px 20px;
+  padding: 15px 18px 18px;
 }
-.mac-pane { display: flex; flex-direction: column; gap: 16px; }
+.mac-pane { display: flex; flex-direction: column; gap: 14px; }
 .mac-stack { display: flex; flex-direction: column; gap: 14px; }
 .mac-section { display: flex; flex-direction: column; }
 .mac-section-label { font-size: 12px; font-weight: 500; color: var(--m-sub); padding: 0 6px 6px; }
@@ -187,31 +187,179 @@
 .mac-row-label { font-size: 13px; font-weight: 500; color: var(--m-text); }
 .mac-row-key { flex-shrink: 0; }
 .mac-row-sub { font-size: 11.5px; color: var(--m-sub); line-height: 1.45; }
+.mac-row-sub.is-err-text { color: var(--m-red-text); }
+.mac-row-sub.is-warn-text { color: var(--m-orange-text); }
 .mac-row-extra { margin-top: 2px; }
-.mac-row-err { font-size: 11.5px; color: var(--m-red); line-height: 1.4; margin-top: 2px; }
+.mac-row-err { font-size: 11.5px; color: var(--m-red-text); line-height: 1.4; margin-top: 2px; }
 .mac-row-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .mac-row-inset { padding: 0 14px 12px; }
 
-/* Hero Status + Primary Action Row */
-.mac-hero-row { padding: 14px 16px; min-height: 64px; }
-.mac-hero-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+/* Scheme A: Semantic Status Hero Card + Embedded 3-Column Check Strip */
+.mac-status-card {
+  background: var(--m-group);
+  border: 1px solid var(--m-group-border);
+  border-left: 4px solid var(--m-muted);
+  border-radius: 11px;
+  box-shadow: var(--m-group-shadow);
+  overflow: hidden;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+.mac-status-card.tone-ok {
+  background: var(--m-green-bg);
+  border-color: var(--m-green-border);
+  border-left-color: var(--m-green);
+}
+.mac-status-card.tone-warn {
+  background: var(--m-orange-bg);
+  border-color: var(--m-orange-border);
+  border-left-color: var(--m-orange);
+}
+.mac-status-card.tone-err {
+  background: var(--m-red-bg);
+  border-color: var(--m-red-border);
+  border-left-color: var(--m-red);
+}
+.mac-status-card.tone-checking {
+  background: var(--m-group);
+  border-color: var(--m-blue-border);
+  border-left-color: var(--m-blue);
+}
+
+.mac-status-main {
+  padding: 13px 14px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.mac-status-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+}
 .mac-hero-badge {
-  width: 36px; height: 36px; border-radius: 9px;
+  width: 36px; height: 36px; border-radius: 9px; margin-top: 1px;
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   background: var(--m-fill); color: var(--m-sub);
 }
 .mac-hero-badge.tone-ok { background: var(--m-green-soft); color: var(--m-green-text); }
 .mac-hero-badge.tone-warn { background: var(--m-orange-soft); color: var(--m-orange-text); }
-.mac-hero-badge.tone-err { background: var(--m-red-soft); color: var(--m-red); }
+.mac-hero-badge.tone-err { background: var(--m-red-soft); color: var(--m-red-text); }
 .mac-hero-badge.tone-checking { background: var(--m-blue-soft); color: var(--m-blue); }
 
-.mac-hero-copy { flex: 1; min-width: 0; }
-.mac-hero-title-line { display: flex; align-items: center; gap: 7px; }
-.mac-hero-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--m-text); }
-.mac-hero-sub { font-size: 12px; color: var(--m-sub); margin-top: 2px; line-height: 1.4; }
-.mac-hero-action { flex-shrink: 0; }
+.mac-status-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.mac-status-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.mac-status-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap;
+  background: var(--m-fill); color: var(--m-sub);
+}
+.mac-status-badge.tone-ok { background: var(--m-green-soft); color: var(--m-green-text); }
+.mac-status-badge.tone-warn { background: var(--m-orange-soft); color: var(--m-orange-text); }
+.mac-status-badge.tone-err { background: var(--m-red-soft); color: var(--m-red-text); }
+.mac-status-badge.tone-checking { background: var(--m-blue-soft); color: var(--m-blue); }
+
+.mac-ip-pill {
+  max-width: 172px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--m-group-border);
+  background: var(--m-group);
+  color: var(--m-sub);
+  font-size: 11px;
+  font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.13s ease, color 0.13s ease;
+}
+.mac-ip-pill:hover { border-color: var(--m-blue); color: var(--m-text); }
+.mac-ip-pill.is-locked { color: var(--m-green-text); border-color: var(--m-green-border); }
+.mac-ip-pill svg { flex-shrink: 0; }
+.mac-ip-copy-icon { opacity: 0.65; }
+.mac-ip-pill:hover .mac-ip-copy-icon { opacity: 1; }
+.mac-ip-copied { color: var(--m-green-text); }
+
+.mac-status-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--m-text);
+  line-height: 1.32;
+}
+.mac-status-desc {
+  font-size: 12px;
+  color: var(--m-sub);
+  line-height: 1.45;
+}
+
+.mac-status-action { flex-shrink: 0; padding-top: 2px; }
 .mac-action-pair { display: inline-flex; align-items: center; gap: 6px; }
+.mac-action-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.mac-risky-link {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  color: var(--m-orange-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.13s ease;
+}
+.mac-risky-link:hover:not(:disabled) { text-decoration: underline; }
+.mac-risky-link:disabled { opacity: 0.45; cursor: not-allowed; }
 .mac-muted-label { font-size: 12px; color: var(--m-muted); }
+
+/* Embedded 3-Column Verification Strip */
+.mac-check-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--m-sep);
+  background: var(--m-group);
+}
+.mac-check-cell {
+  padding: 8px 12px 9px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mac-check-cell + .mac-check-cell { border-left: 1px solid var(--m-sep); }
+.mac-check-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--m-muted);
+  min-width: 0;
+}
+.mac-check-icon { flex-shrink: 0; }
+.mac-check-icon.is-ok { color: var(--m-green); }
+.mac-check-icon.is-warn { color: var(--m-orange); }
+.mac-check-icon.is-err { color: var(--m-red); }
+.mac-check-icon.is-checking { color: var(--m-blue); }
+.mac-check-dot-muted {
+  width: 11px; height: 11px; border-radius: 50%;
+  border: 1.8px solid var(--m-muted); opacity: 0.45; flex-shrink: 0;
+}
+.mac-check-value {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--m-text);
+  line-height: 1.3;
+}
+.mac-check-value.state-ok { color: var(--m-green-text); }
+.mac-check-value.state-warn { color: var(--m-orange-text); }
+.mac-check-value.state-err { color: var(--m-red-text); }
+.mac-check-value.state-checking { color: var(--m-blue); }
+.mac-check-value.state-muted { color: var(--m-muted); font-weight: 500; }
 
 /* Line Row Right Value */
 .mac-line-value {
@@ -219,6 +367,7 @@
   flex: 1; min-width: 0;
 }
 .mac-line-name { font-size: 13px; color: var(--m-sub); }
+.mac-line-latency { font-size: 11.5px; color: var(--m-muted); flex-shrink: 0; }
 .mac-chevron { color: var(--m-muted); flex-shrink: 0; }
 .mac-link-text { font-size: 13px; color: var(--m-blue); font-weight: 500; }
 
@@ -230,10 +379,11 @@
 .mac-green-count { font-size: 11.5px; font-weight: 500; color: var(--m-green-text); }
 .mac-pill-tag {
   display: inline-flex; align-items: center; gap: 4px;
-  font-size: 11px; font-weight: 500; padding: 1.5px 7px; border-radius: 999px; white-space: nowrap;
+  font-size: 11px; font-weight: 600; padding: 1.5px 7px; border-radius: 999px; white-space: nowrap;
 }
 .mac-pill-tag.is-muted { background: var(--m-fill); color: var(--m-sub); }
 .mac-pill-tag.is-warn { background: var(--m-orange-soft); color: var(--m-orange-text); }
+.mac-pill-tag.is-err { background: var(--m-red-soft); color: var(--m-red-text); }
 .mac-pill-tag.is-ok { background: var(--m-green-soft); color: var(--m-green-text); }
 
 /* ==================== Native Apple Push Buttons & Controls ==================== */
@@ -260,6 +410,22 @@
   box-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.16), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
 }
 .mac-btn-primary:hover:not(:disabled) { background: var(--m-blue-hover); }
+.mac-btn-success {
+  border: none;
+  background: var(--m-green);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.18), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+}
+.mac-btn-success:hover:not(:disabled) { background: var(--m-green-hover); }
+.mac-btn-warn {
+  border: none;
+  background: var(--m-orange);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.16);
+}
+.mac-btn-warn:hover:not(:disabled) { background: var(--m-orange-hover); }
 .mac-btn-secondary {
   border: 1px solid var(--m-btn-sec-border);
   background: var(--m-btn-sec-bg);
@@ -269,7 +435,7 @@
 .mac-btn-secondary:hover:not(:disabled) { background: var(--m-hover); }
 .mac-btn-danger { border: none; background: var(--m-red); color: #ffffff; }
 .mac-btn-danger:hover:not(:disabled) { opacity: 0.9; }
-.mac-btn-danger-soft { border: none; background: var(--m-red-soft); color: var(--m-red); }
+.mac-btn-danger-soft { border: none; background: var(--m-red-soft); color: var(--m-red-text); }
 .mac-btn-danger-soft:hover:not(:disabled) { opacity: 0.85; }
 
 .mac-btn-icon {

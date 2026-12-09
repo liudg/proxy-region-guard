@@ -1,24 +1,30 @@
 import React from 'react';
-import { ChevronRight, RefreshCw } from 'lucide-react';
+import { ChevronRight, FolderOpen, Play, RefreshCw } from 'lucide-react';
 import { inferNodeCountryCode } from '../../shared/countries';
 import { AppStateSnapshot } from '../../shared/types';
 import { AntigravityBrandIcon } from '../BrandIcons';
 import { CountryFlag } from '../CountryFlag';
 import { PrivateKernelStatus } from '../PrivateKernelStatus';
 import { FeedbackMessage } from './dashboardTypes';
-import { ClashPrerequisiteNotices, CliStatusBadge, FeedbackBanner } from './LauncherShared';
+import { ClashPrerequisiteNotices, CliStatusBadge, FeedbackBanner, StatusHeroCard } from './LauncherShared';
+import { buildAntigravityHeroModel } from './launcherStatusModel';
 
 export interface AntigravityLauncherPaneProps {
   state: AppStateSnapshot;
   isSwitchingAgNode: boolean;
   isLaunchingAg: boolean;
+  isRestartingKernel: boolean;
   isRefreshingCli: boolean;
   isUpdatingCli: boolean;
+  copiedAgIp: boolean;
   agFeedback: FeedbackMessage | null;
   onState: (next: AppStateSnapshot) => void;
   onOpenNodePicker: () => void;
   onProbeNode: () => void;
+  onRestartKernel: () => void;
+  onCopyAgIp: () => void;
   onLaunch: () => void;
+  onRiskyLaunch: () => void;
   onTerminate: () => void;
   onRefreshCliState: () => void;
   onToggleAntigravityCli: (enabled: boolean) => void;
@@ -26,121 +32,204 @@ export interface AntigravityLauncherPaneProps {
 }
 
 export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = ({
-  state, isSwitchingAgNode, isLaunchingAg, isRefreshingCli, isUpdatingCli, agFeedback,
-  onState, onOpenNodePicker, onProbeNode, onLaunch, onTerminate,
-  onRefreshCliState, onToggleAntigravityCli, onOpenPathSettings,
+  state, isSwitchingAgNode, isLaunchingAg, isRestartingKernel, isRefreshingCli, isUpdatingCli,
+  copiedAgIp, agFeedback, onState, onOpenNodePicker, onProbeNode, onRestartKernel, onCopyAgIp,
+  onLaunch, onRiskyLaunch, onTerminate, onRefreshCliState, onToggleAntigravityCli, onOpenPathSettings,
 }) => {
-  const { config, clashInfo, antigravityState: ag, cliState } = state;
+  const { config, clashInfo, antigravityState: ag, cliState, privateChannels } = state;
   const agCliInfo = cliState.antigravityCli;
+  const kernel = privateChannels.antigravity;
   const probe = ag.nodeProbe;
   const hasGoogleIssue = Boolean(probe && (probe.regionMismatchDetail || probe.googleAiSupported === false));
   const installed = Boolean(ag.detectedExePath || ag.running);
   const nodeFlagCode = probe?.countryCode || (config.antigravityClashNode ? inferNodeCountryCode(config.antigravityClashNode) : null);
+  const heroModel = buildAntigravityHeroModel(state, { isSwitchingNode: isSwitchingAgNode });
 
-  let tone: 'idle' | 'ok' | 'warn' | 'err' | 'checking' = 'idle';
-  let statusTitle = '未选择固定线路';
-  let statusSub = '无需修改电脑时区，退出 AI 专线后依然保持可用';
   let heroAction: React.ReactNode = null;
-
-  if (!config.antigravityClashNode) {
-    tone = 'idle';
-    heroAction = (
-      <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
-        选择线路
-      </button>
-    );
-  } else if ((ag.isProbingNode || isSwitchingAgNode) && !probe && !ag.nodeProbeError) {
-    tone = 'checking';
-    statusTitle = '正在检测线路…';
-    statusSub = '核验固定线路连通性与服务地区';
-  } else if (ag.nodeProbeError) {
-    tone = 'err';
-    statusTitle = '当前线路连接失败';
-    statusSub = '请点击重测或更换其他可用海外线路';
-    heroAction = (
-      <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
-        更换线路
-      </button>
-    );
-  } else {
-    const latencySuffix = probe ? ` · ${probe.latencyMs} ms` : '';
-    const regionName = probe?.countryName || '固定';
-
-    if (ag.running && !ag.proxiedSession) {
-      tone = 'warn';
-      statusTitle = '未走固定线路';
-      statusSub = `由外部直接打开，重启即可生效${latencySuffix}`;
-    } else if (hasGoogleIssue) {
-      tone = 'warn';
-      statusTitle = `${regionName}地区可能受限`;
-      statusSub = `Google 服务可能不支持该地区，建议换美/日/新线路${latencySuffix}`;
-    } else if (ag.running && ag.proxiedSession) {
-      tone = 'ok';
-      statusTitle = `${regionName}固定线路运行中`;
-      statusSub = `退出 AI 专线后依然可用${latencySuffix}`;
-    } else {
-      tone = 'ok';
-      statusTitle = `${regionName}线路已就绪`;
-      statusSub = `无需修改电脑时区${latencySuffix}`;
-    }
-
-    if (installed) {
-      heroAction = ag.running ? (
+  switch (heroModel.actionKind) {
+    case 'select-node':
+      heroAction = (
+        <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+          选择线路
+        </button>
+      );
+      break;
+    case 'checking':
+      heroAction = (
+        <button type="button" className="mac-btn mac-btn-secondary" disabled>
+          <RefreshCw size={12} className="spin" />
+          <span>检测中</span>
+        </button>
+      );
+      break;
+    case 'reconnect-kernel':
+      heroAction = (
+        <div className="mac-action-pair">
+          <button type="button" className="mac-btn mac-btn-secondary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+            更换线路
+          </button>
+          <button type="button" className="mac-btn mac-btn-primary" disabled={isRestartingKernel || isSwitchingAgNode} onClick={onRestartKernel}>
+            {isRestartingKernel ? '重连中…' : '重新连接'}
+          </button>
+        </div>
+      );
+      break;
+    case 'replace-or-reprobe':
+      heroAction = (
+        <div className="mac-action-pair">
+          <button type="button" className="mac-btn mac-btn-secondary" disabled={ag.isProbingNode || isSwitchingAgNode} onClick={onProbeNode}>
+            {ag.isProbingNode ? '检测中…' : '重测'}
+          </button>
+          <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+            更换线路
+          </button>
+        </div>
+      );
+      break;
+    case 'running-unproxied':
+      heroAction = installed ? (
         <div className="mac-action-pair">
           <button
             type="button"
-            className={`mac-btn ${ag.proxiedSession ? 'mac-btn-secondary' : 'mac-btn-primary'}`}
+            className="mac-btn mac-btn-primary"
             disabled={!ag.canLaunch || isLaunchingAg || isSwitchingAgNode}
             onClick={onLaunch}
           >
-            {isLaunchingAg ? '启动中…' : ag.proxiedSession ? '重启' : '重启生效'}
+            {isLaunchingAg ? '启动中…' : '重启生效'}
           </button>
           <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminate}>关闭</button>
         </div>
       ) : (
+        <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminate}>关闭</button>
+      );
+      break;
+    case 'running-unproxied-risky':
+      heroAction = (
+        <div className="mac-action-stack">
+          <div className="mac-action-pair">
+            <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+              更换线路
+            </button>
+            <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminate}>关闭</button>
+          </div>
+          {installed && ag.canLaunch && (
+            <button
+              type="button"
+              className="mac-risky-link"
+              disabled={isLaunchingAg || isSwitchingAgNode}
+              onClick={onRiskyLaunch}
+            >
+              {isLaunchingAg ? '重启中…' : '仍要重启 →'}
+            </button>
+          )}
+        </div>
+      );
+      break;
+    case 'risky-launch':
+      heroAction = (
+        <div className="mac-action-stack">
+          {ag.running ? (
+            <div className="mac-action-pair">
+              <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+                更换线路
+              </button>
+              <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminate}>关闭</button>
+            </div>
+          ) : (
+            <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+              更换线路
+            </button>
+          )}
+          <button
+            type="button"
+            className="mac-risky-link"
+            disabled={!ag.canLaunch || isLaunchingAg || isSwitchingAgNode}
+            onClick={onRiskyLaunch}
+          >
+            {isLaunchingAg ? (ag.running ? '重启中…' : '启动中…') : ag.running ? '仍要重启 →' : '仍要启动 →'}
+          </button>
+        </div>
+      );
+      break;
+    case 'running':
+      heroAction = (
+        <div className="mac-action-pair">
+          <button
+            type="button"
+            className="mac-btn mac-btn-secondary"
+            disabled={!ag.canLaunch || isLaunchingAg || isSwitchingAgNode}
+            onClick={onLaunch}
+          >
+            {isLaunchingAg ? '启动中…' : '重启'}
+          </button>
+          <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminate}>关闭</button>
+        </div>
+      );
+      break;
+    case 'no-desktop':
+      heroAction = hasGoogleIssue ? (
+        <div className="mac-action-pair">
+          <button type="button" className="mac-btn mac-btn-secondary" onClick={onOpenPathSettings}>
+            <FolderOpen size={13} />
+            <span>指定位置</span>
+          </button>
+          <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingAgNode} onClick={onOpenNodePicker}>
+            更换线路
+          </button>
+        </div>
+      ) : (
+        <button type="button" className="mac-btn mac-btn-secondary" onClick={onOpenPathSettings}>
+          <FolderOpen size={13} />
+          <span>指定位置</span>
+        </button>
+      );
+      break;
+    case 'launch-ready':
+      heroAction = (
         <button
           type="button"
-          className="mac-btn mac-btn-primary"
+          className="mac-btn mac-btn-success"
           disabled={!ag.canLaunch || isLaunchingAg || isSwitchingAgNode}
           onClick={onLaunch}
         >
-          {isLaunchingAg ? '启动中…' : '启动'}
+          <Play size={11} fill="currentColor" />
+          <span>{isLaunchingAg ? '启动中…' : '启动'}</span>
         </button>
       );
-    } else {
-      heroAction = <span className="mac-muted-label">仅终端可用</span>;
-    }
+      break;
   }
+
+  const cliChannelBlocked = Boolean(
+    config.antigravityCliEnabled && (!config.antigravityClashNode || kernel.phase === 'error' || Boolean(kernel.verificationError))
+  );
+  const cliLineFailed = Boolean(config.antigravityCliEnabled && !cliChannelBlocked && ag.nodeProbeError);
+  const cliRegionWarn = Boolean(config.antigravityCliEnabled && !cliChannelBlocked && !cliLineFailed && hasGoogleIssue);
+
+  const cliSubText = config.antigravityCliEnabled && agCliInfo.shadowedByPath
+    ? '被系统其他路径遮挡，请以管理员身份运行 AI 专线以自动修复'
+    : cliChannelBlocked
+    ? '专属通道未就绪前，终端 agy 启动将被拦截'
+    : cliLineFailed
+    ? '当前线路连接失败，终端 agy 暂无法正常访问'
+    : cliRegionWarn
+    ? '共用此固定线路（当前出口存在 Google 地区受限风险）'
+    : config.antigravityCliEnabled
+    ? '新开终端输入 agy 共用此固定线路'
+    : '开启后让终端 agy 命令共用此固定线路';
 
   return (
     <div className="mac-pane">
       <ClashPrerequisiteNotices clashInfo={clashInfo} hasSelectedNode={Boolean(config.antigravityClashNode)} />
       {agFeedback && !agFeedback.ok && <FeedbackBanner feedback={agFeedback} />}
 
-      {/* Group 1: Status & Primary Action */}
-      <section className="mac-group">
-        <div className="mac-row mac-hero-row">
-          <div className="mac-hero-left">
-            <div className={`mac-hero-badge tone-${tone}`}>
-              {tone === 'checking' ? (
-                <RefreshCw size={17} className="spin" />
-              ) : probe?.countryCode ? (
-                <CountryFlag code={probe.countryCode} size="md" />
-              ) : (
-                <AntigravityBrandIcon size={20} />
-              )}
-            </div>
-            <div className="mac-hero-copy">
-              <div className="mac-hero-title-line">
-                <span className="mac-hero-title">{statusTitle}</span>
-                <span className={`status-dot ${tone}`} />
-              </div>
-              <div className="mac-hero-sub tnum">{statusSub}</div>
-            </div>
-          </div>
-          {heroAction && <div className="mac-hero-action">{heroAction}</div>}
-        </div>
-      </section>
+      {/* Group 1: Scheme A Status Card + Embedded Verification Strip */}
+      <StatusHeroCard
+        model={heroModel}
+        brandIcon={<AntigravityBrandIcon size={20} />}
+        copiedIp={copiedAgIp}
+        onCopyIp={onCopyAgIp}
+        action={heroAction}
+      />
 
       {/* Group 2: Line & Terminal agy Controls */}
       <div className="mac-section">
@@ -159,6 +248,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                 <>
                   {nodeFlagCode && <CountryFlag code={nodeFlagCode} size="sm" />}
                   <span className="mac-line-name ellipsis" title={config.antigravityClashNode}>{config.antigravityClashNode}</span>
+                  {probe && <span className="mac-line-latency tnum">{probe.latencyMs} ms</span>}
                   <button
                     type="button"
                     className="mac-btn-icon mac-btn-icon-sm"
@@ -183,9 +273,20 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                   终端 <code className="mac-cmd-inline">agy</code> 命令
                 </span>
                 {ag.cliSessionCount > 0 && (
-                  <span className="mac-green-count">{ag.cliSessionCount} 个在用</span>
+                  <span className="mac-pill-tag is-ok">{ag.cliSessionCount} 个在用</span>
                 )}
                 {config.antigravityCliEnabled && <CliStatusBadge item={agCliInfo} />}
+                {config.antigravityCliEnabled && !agCliInfo.shadowedByPath && agCliInfo.detectedTargetPath && (
+                  cliChannelBlocked ? (
+                    <span className="mac-pill-tag is-err">当前不可用</span>
+                  ) : cliLineFailed ? (
+                    <span className="mac-pill-tag is-err">线路异常</span>
+                  ) : cliRegionWarn ? (
+                    <span className="mac-pill-tag is-warn">地区受限</span>
+                  ) : ag.cliSessionCount === 0 && kernel.phase === 'ready' ? (
+                    <span className="mac-pill-tag is-ok">可直接使用</span>
+                  ) : null
+                )}
                 {config.antigravityCliEnabled && agCliInfo.shadowedByPath && (
                   <button
                     type="button"
@@ -198,12 +299,8 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                   </button>
                 )}
               </div>
-              <div className="mac-row-sub">
-                {config.antigravityCliEnabled && agCliInfo.shadowedByPath
-                  ? '被系统其他路径遮挡，请以管理员身份运行 AI 专线以自动修复'
-                  : config.antigravityCliEnabled
-                  ? '新开终端输入 agy 共用此固定线路'
-                  : '开启后让终端 agy 命令共用此固定线路'}
+              <div className={`mac-row-sub ${cliChannelBlocked || cliLineFailed ? 'is-err-text' : cliRegionWarn ? 'is-warn-text' : ''}`}>
+                {cliSubText}
               </div>
               {config.antigravityCliEnabled && cliState.pathSyncError && (
                 <div className="mac-row-err">{cliState.pathSyncError}</div>
@@ -221,10 +318,10 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
           </div>
         </section>
 
-        <PrivateKernelStatus channel="antigravity" state={state.privateChannels.antigravity} onState={onState} />
+        <PrivateKernelStatus channel="antigravity" state={state.privateChannels.antigravity} hidePhaseNotices onState={onState} />
 
         <div className="mac-footnote">
-          {!installed ? (
+          {!installed && heroModel.actionKind !== 'no-desktop' ? (
             <>
               未检测到本机安装 Antigravity 桌面版（仅使用终端命令无需安装）。
               <button type="button" className="mac-link-btn" onClick={onOpenPathSettings}>手动指定位置…</button>

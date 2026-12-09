@@ -19,7 +19,9 @@ import { createStatusTrayIcon, createWindowAppIcon } from '../electron/ui';
 import { signUpdateManifest, verifyUpdateManifestSignature } from '../electron/updater';
 import { getTargetServiceVerificationError, isValidIpAddress } from '../src/shared/probeValidation';
 import { isWindowsLocaleMatchingCountry } from '../src/shared/timezones';
+import { AppStateSnapshot } from '../src/shared/types';
 import { UpdateReleaseManifest, validateUpdateManifestStructure } from '../src/shared/updateManifest';
+import { buildAntigravityHeroModel, buildClaudeHeroModel, formatShortTimeZone } from '../src/components/dashboard/launcherStatusModel';
 import { assertPortReleased, closeServer, freePort, listen, root, stageMihomoCore, until, writeVergeProfile } from './consensus/testHarness';
 import { validateSnapshots } from './snapshotValidation';
 import { validateWindowsLocaleHandling } from './winLocaleValidation';
@@ -71,7 +73,68 @@ async function run(): Promise<void> {
   assert.ok(getTargetServiceVerificationError(null, 'claude'));
   for (const st of ['ok', 'mismatch', 'error', 'unset', 'checking'] as const) assert.ok(!createStatusTrayIcon(st).isEmpty());
   assert.ok(!createWindowAppIcon('ok').isEmpty());
-  console.log('通过：端口冲突配置拒绝保存，地区与目标服务校验保持拒绝条件');
+
+  const baseUiSnap: AppStateSnapshot = {
+    status: 'ok',
+    isSyncingLocale: false,
+    config: store.get(),
+    winLocale: { timeZoneId: 'Tokyo Standard Time', timeZoneDisplayName: '(UTC+09:00) 大阪，札幌，东京', regionCode: 'JP', regionName: '日本' },
+    clashInfo: { connected: true, error: null, tunEnabled: false, catalogErrors: [], source: 'test', mode: 'rule', mixedPort: 7897, activeNode: null, activeProfileUid: null, activeProfileName: null, nodeChain: [], availableNodes: [], profileGroups: [] },
+    privateChannels: {
+      claude: { phase: 'ready', pid: 1, port: 27897, nodeName: 'JP-01', profileUid: 'p1', profileName: 'Sub', generation: 1, error: null, verificationError: null, sourceStatus: 'current', sourceError: null, restartAttempts: 0, nextRetryAt: null },
+      antigravity: { phase: 'ready', pid: 2, port: 27898, nodeName: 'JP-03', profileUid: 'p1', profileName: 'Sub', generation: 1, error: null, verificationError: null, sourceStatus: 'current', sourceError: null, restartAttempts: 0, nextRetryAt: null },
+    },
+    claudeState: {
+      detectedExePath: 'C:\\Claude\\claude.exe', installType: 'squirrel', running: false, processCount: 0, desktopRunning: false, desktopProcessCount: 0, cliSessionCount: 0,
+      authorizedSession: false, envReady: true, guardBlockReason: null, canLaunch: true, launchBlockReason: null, threeWayMatched: true,
+      proxyCountryCode: 'JP', proxyCountryName: '日本', winRegionMatched: true, winTimeZoneMatched: true, isProbingNode: false,
+      nodeProbe: { ip: '153.142.88.104', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 86, checkedAt: Date.now(), claudeTraceLoc: 'JP', claudeTraceIp: '153.142.88.104', claudeTraceCountryCode: 'JP' },
+      nodeProbeError: null, verificationFailure: null, lastVerificationSuccessAt: Date.now(), lockedSessionIp: null,
+    },
+    antigravityState: {
+      detectedExePath: 'C:\\Antigravity\\Antigravity.exe', installType: 'standard', running: false, uiProcessCount: 0, languageServerCount: 0, totalProcessCount: 0, cliSessionCount: 0,
+      proxiedSession: false, canLaunch: true, launchHint: null, isProbingNode: false,
+      nodeProbe: { ip: '103.88.14.21', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 881, checkedAt: Date.now(), googleCountryCode: 'HK', googleCountryName: '中国香港', googleAiSupported: false, regionMismatchDetail: '离线库为 日本 (JP)，但 Google 实际识别为 中国香港 (HK)' },
+      nodeProbeError: null,
+    },
+    cliState: {
+      shimsDir: 'C:\\shims', userPathRegistered: true, pathSyncError: null,
+      claudeCli: { command: 'claude', channel: 'claude', enabled: true, shimReady: true, detectedTargetPath: 'C:\\claude.cmd', activeSessions: 0 },
+      antigravityCli: { command: 'agy', channel: 'antigravity', enabled: true, shimReady: true, detectedTargetPath: 'C:\\agy.cmd', activeSessions: 0 },
+    },
+    updateState: { currentVersion: '2.2.0', electronVersion: '33.2.1', isPackaged: false, status: 'idle', hasUpdate: false, latestVersion: null, publishedAt: null, releaseNotes: null, deliveryMode: null, includeMmdbUpdate: false, downloadTotalBytes: null, downloadedBytes: 0, progressPercent: null, signatureVerified: false, lastCheckedAt: null, lastSuccessfulCheckAt: null, viaChannel: null, error: null, releasePageUrl: 'https://example.com' },
+    geoDbSource: 'offline',
+    logs: [],
+  };
+  baseUiSnap.config = { ...baseUiSnap.config, selectedClashNode: 'JP-01', antigravityClashNode: 'JP-03' };
+  assert.equal(formatShortTimeZone('(UTC+09:00) 大阪，札幌，东京'), '东京 (UTC+9)');
+  const agSongzhong = buildAntigravityHeroModel(baseUiSnap, { isSwitchingNode: false });
+  assert.equal(agSongzhong.tone, 'warn');
+  assert.equal(agSongzhong.actionKind, 'risky-launch');
+  assert.equal(agSongzhong.exitIp, '103.88.14.21');
+  assert.match(agSongzhong.title, /日本线路被 Google 识别为中国香港/);
+  assert.doesNotMatch(agSongzhong.description, /建议换美\/日\/新/);
+  const agKernelErr = buildAntigravityHeroModel({
+    ...baseUiSnap,
+    privateChannels: { ...baseUiSnap.privateChannels, antigravity: { ...baseUiSnap.privateChannels.antigravity, phase: 'error', error: '端口 27898 已被占用' } },
+    antigravityState: { ...baseUiSnap.antigravityState, canLaunch: false, launchHint: '端口 27898 已被占用', nodeProbe: null },
+  }, { isSwitchingNode: false });
+  assert.equal(agKernelErr.tone, 'err');
+  assert.equal(agKernelErr.actionKind, 'reconnect-kernel');
+  assert.match(agKernelErr.badgeText, /不可启动/);
+  const clReady = buildClaudeHeroModel(baseUiSnap, { isSwitchingNode: false });
+  assert.equal(clReady.tone, 'ok');
+  assert.equal(clReady.actionKind, 'launch-ready');
+  assert.equal(clReady.exitIp, '153.142.88.104');
+  const clTzBlocked = buildClaudeHeroModel({
+    ...baseUiSnap,
+    winLocale: { timeZoneId: 'China Standard Time', timeZoneDisplayName: '(UTC+08:00) 北京，重庆', regionCode: 'CN', regionName: '中国' },
+    claudeState: { ...baseUiSnap.claudeState, envReady: false, canLaunch: false, winRegionMatched: false, winTimeZoneMatched: false, guardBlockReason: '系统区域不一致' },
+  }, { isSwitchingNode: false });
+  assert.equal(clTzBlocked.tone, 'warn');
+  assert.equal(clTzBlocked.actionKind, 'align-tz');
+  assert.match(clTzBlocked.badgeText, /不可启动/);
+  console.log('通过：端口冲突配置拒绝保存，地区与目标服务校验及状态展示模型保持准确');
 
   const fixture = path.join(root, 'subscriptions'), name = '本地真实转发,#🙂', sourceFile = path.join(fixture, 'profiles', 'local.yaml');
   const source = { proxies: [{ name, type: 'direct', udp: true }], dns: { 'proxy-server-nameserver': ['223.5.5.5'] } };

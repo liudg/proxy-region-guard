@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { isValidIsoCountryCode } from '../../shared/countries';
-import { getTargetServiceVerificationError } from '../../shared/probeValidation';
 import { DEFAULT_CHINA_REGION_CODE, DEFAULT_CHINA_TIMEZONE_ID, isWindowsLocaleReadable } from '../../shared/timezones';
 import { AppConfig, AppStateSnapshot, PrivateChannelId, ThemeMode } from '../../shared/types';
 import { ActiveTab, extractErrorMessage, FeedbackMessage, FeedbackScope, PendingAgConfirm, PendingClaudeConfirm, SettingsSubTab } from './dashboardTypes';
+import { buildAntigravityHeroModel, buildClaudeHeroModel } from './launcherStatusModel';
 
 function resolveEffectiveTheme(mode: ThemeMode, systemDark: boolean): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') return mode;
@@ -17,6 +16,7 @@ export function useDashboardController() {
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
   const [nodePickerChannel, setNodePickerChannel] = useState<PrivateChannelId | null>(null);
   const [systemDark, setSystemDark] = useState<boolean>(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false);
+  const [copiedClaudeIp, setCopiedClaudeIp] = useState(false);
   const [copiedAgIp, setCopiedAgIp] = useState(false);
   const [copiedAgProxy, setCopiedAgProxy] = useState(false);
   const [dedicatedPortInput, setDedicatedPortInput] = useState('27897');
@@ -27,6 +27,7 @@ export function useDashboardController() {
   const [isLaunchingAg, setIsLaunchingAg] = useState(false);
   const [isSwitchingAgNode, setIsSwitchingAgNode] = useState(false);
   const [isUpdatingCli, setIsUpdatingCli] = useState(false);
+  const [isRestartingKernel, setIsRestartingKernel] = useState<PrivateChannelId | null>(null);
   const [isActionBusy, setIsActionBusy] = useState(false);
   const [pendingAgConfirm, setPendingAgConfirm] = useState<PendingAgConfirm>(null);
   const [pendingClaudeConfirm, setPendingClaudeConfirm] = useState<PendingClaudeConfirm>(null);
@@ -97,8 +98,17 @@ export function useDashboardController() {
   }, [state?.config.dedicatedProxyPort, state?.config.antigravityDedicatedPort]);
 
   useEffect(() => {
-    if (!state?.antigravityState.running && pendingAgConfirm) setPendingAgConfirm(null);
-  }, [state?.antigravityState.running, pendingAgConfirm]);
+    if (!state || !pendingAgConfirm) return;
+    if (!state.antigravityState.running && (pendingAgConfirm === 'restart' || pendingAgConfirm === 'risky-restart' || pendingAgConfirm === 'kill')) {
+      setPendingAgConfirm(null);
+      return;
+    }
+    const probe = state.antigravityState.nodeProbe;
+    const hasRisk = Boolean(probe && (probe.regionMismatchDetail || probe.googleAiSupported === false));
+    if ((pendingAgConfirm === 'risky-launch' || pendingAgConfirm === 'risky-restart') && (!hasRisk || !state.antigravityState.canLaunch)) {
+      setPendingAgConfirm(null);
+    }
+  }, [state, pendingAgConfirm]);
 
   useEffect(() => {
     if (!state) return;
@@ -157,10 +167,28 @@ export function useDashboardController() {
     }
   };
 
+  const handleCopyClaudeIp = () => {
+    const ip = state?.claudeState.lockedSessionIp || state?.claudeState.nodeProbe?.claudeTraceIp || state?.claudeState.nodeProbe?.ip;
+    if (!ip) return;
+    void navigator.clipboard.writeText(ip);
+    setCopiedClaudeIp(true); setTimeout(() => setCopiedClaudeIp(false), 1800);
+  };
   const handleCopyAgIp = () => {
     if (!state?.antigravityState.nodeProbe?.ip) return;
     void navigator.clipboard.writeText(state.antigravityState.nodeProbe.ip);
     setCopiedAgIp(true); setTimeout(() => setCopiedAgIp(false), 1800);
+  };
+  const handleRestartPrivateKernel = async (channel: PrivateChannelId) => {
+    if (isRestartingKernel) return;
+    setIsRestartingKernel(channel);
+    try {
+      setState(await window.guardAPI.restartPrivateKernel(channel));
+      showFeedback(channel === 'claude' ? 'claude' : 'ag', true, '已尝试重新连接本地专属通道');
+    } catch (err) {
+      notifyError(err, channel === 'claude' ? 'claude' : 'ag');
+    } finally {
+      setIsRestartingKernel(null);
+    }
   };
   const handleCopyAgProxyUrl = () => {
     if (!state) return;
@@ -286,6 +314,7 @@ export function useDashboardController() {
     await runActionResult('ag', setIsLaunchingAg, () => window.guardAPI.launchAntigravity());
   };
   const handleLaunchAntigravity = () => state && (state.antigravityState.running ? setPendingAgConfirm('restart') : void executeLaunchAntigravity());
+  const handleRiskyLaunchAntigravity = () => state && setPendingAgConfirm(state.antigravityState.running ? 'risky-restart' : 'risky-launch');
   const executeTerminateAntigravity = () => {
     if (isActionBusy) return Promise.resolve();
     setPendingAgConfirm(null);
@@ -364,68 +393,35 @@ export function useDashboardController() {
 
   if (!state) return { ready: false as const, resolvedTheme };
 
-  const { config, winLocale, claudeState, antigravityState, updateState } = state;
+  const { config, winLocale, claudeState, updateState } = state;
   const isAlreadyChinaDefaultLocale = isWindowsLocaleReadable(winLocale) && winLocale.regionCode.toUpperCase() === DEFAULT_CHINA_REGION_CODE && winLocale.timeZoneId.toLowerCase() === DEFAULT_CHINA_TIMEZONE_ID.toLowerCase();
 
-  const claudeVerificationError = claudeState.nodeProbe ? getTargetServiceVerificationError(claudeState.nodeProbe) : null;
-  const claudeFallbackDetectedCode = claudeState.nodeProbe
-    ? [claudeState.nodeProbe.claudeTraceCountryCode, claudeState.nodeProbe.claudeTraceLoc, claudeState.nodeProbe.countryCode].find(isValidIsoCountryCode)?.toUpperCase() ?? null
-    : null;
-
-  const unexpectedIpv6 = Boolean(config.claudeForceIpv4 && claudeState.nodeProbe?.claudeTraceIp?.includes(':'));
-  const claudeLineOk = Boolean(claudeState.proxyCountryCode && config.selectedClashNode && !claudeVerificationError && !unexpectedIpv6);
-  const claudeNeedsTz = Boolean(claudeLineOk && (!claudeState.winRegionMatched || !claudeState.winTimeZoneMatched));
-
-  const claudeDotClass = claudeState.verificationFailure
-    ? 'warn'
-    : claudeState.running
-    ? 'ok'
-    : claudeState.envReady
-    ? 'ok'
-    : claudeState.isProbingNode
-    ? 'checking'
-    : !config.selectedClashNode
-    ? 'idle'
-    : claudeNeedsTz
-    ? 'warn'
-    : 'err';
-
-  const agHasRegionWarn = Boolean(antigravityState.nodeProbe && (antigravityState.nodeProbe.regionMismatchDetail || antigravityState.nodeProbe.googleAiSupported === false));
-  const agDotClass = antigravityState.running && antigravityState.proxiedSession
-    ? (agHasRegionWarn ? 'warn' : 'ok')
-    : antigravityState.running
-    ? 'warn'
-    : antigravityState.isProbingNode
-    ? 'checking'
-    : !config.antigravityClashNode
-    ? 'idle'
-    : state.privateChannels.antigravity.phase === 'ready' && !antigravityState.nodeProbeError
-    ? (agHasRegionWarn ? 'warn' : 'ok')
-    : 'err';
+  const claudeDotClass = buildClaudeHeroModel(state, { isSwitchingNode }).tone;
+  const agDotClass = buildAntigravityHeroModel(state, { isSwitchingNode: isSwitchingAgNode }).tone;
 
   return {
     ready: true as const,
     resolvedTheme,
     state, setState, activeTab, settingsSubTab, setSettingsSubTab, openSettingsSection,
     nodePickerChannel, setNodePickerChannel,
-    copiedAgIp, copiedAgProxy, dedicatedPortInput, setDedicatedPortInput, agDedicatedPortInput, setAgDedicatedPortInput,
-    isRefreshingCli, isUpdatingCli, isActionBusy, isLaunchingClaude, isSwitchingNode,
+    copiedClaudeIp, copiedAgIp, copiedAgProxy, dedicatedPortInput, setDedicatedPortInput, agDedicatedPortInput, setAgDedicatedPortInput,
+    isRefreshingCli, isUpdatingCli, isActionBusy, isRestartingKernel, isLaunchingClaude, isSwitchingNode,
     claudeFeedback: feedbacks.claude, agFeedback: feedbacks.ag, globalNotice: feedbacks.global, updateFeedback: feedbacks.update,
     isLaunchingAg, isSwitchingAgNode,
     pendingAgConfirm, setPendingAgConfirm, pendingClaudeConfirm, setPendingClaudeConfirm,
     updateModalOpen, setUpdateModalOpen, pendingUpdateConfirm, setPendingUpdateConfirm, isApplyingUpdate,
-    isAlreadyChinaDefaultLocale, claudeVerificationError, claudeFallbackDetectedCode,
+    isAlreadyChinaDefaultLocale,
     isClaudeActiveForUpdate: claudeState.running || claudeState.authorizedSession,
     isUpdateBusy: isApplyingUpdate || updateState.status === 'checking' || updateState.status === 'downloading' || updateState.status === 'applying',
     hasNewUpdate: Boolean(updateState.hasUpdate && updateState.latestVersion),
     claudeDotClass, agDotClass,
     closeButtonTitle: config.closeToTray ? '隐藏到系统托盘（后台继续运行）' : '关闭窗口',
-    notifyError, updateConfigSafe, handleCopyAgIp, handleCopyAgProxyUrl, handleRefreshCliState,
+    notifyError, updateConfigSafe, handleCopyClaudeIp, handleCopyAgIp, handleCopyAgProxyUrl, handleRestartPrivateKernel, handleRefreshCliState,
     executeSelectClaudeNode, handleSelectClaudeNode, executeSaveDedicatedPort, handleSaveDedicatedPort,
     executeToggleClaudeForceIpv4, handleToggleClaudeForceIpv4, handleSyncLocaleFromClaude,
     executeRestoreChinaLocale, handleClickRestoreChinaLocale, handleLaunchClaude, executeTerminateClaude, handleTerminateClaude,
     executeDisableClaudeCli, handleToggleClaudeCli, handleSelectAntigravityNode, handleSaveAgDedicatedPort,
-    executeLaunchAntigravity, handleLaunchAntigravity, executeTerminateAntigravity, handleTerminateAntigravity,
+    executeLaunchAntigravity, handleLaunchAntigravity, handleRiskyLaunchAntigravity, executeTerminateAntigravity, handleTerminateAntigravity,
     handleToggleAntigravityCli, handleCheckForUpdates, handleDownloadUpdate,
     executeApplyUpdate, handleClickApplyUpdate, handleOpenReleasePage, closeUpdateModal, handleSwitchMainTab,
     handleToggleSettingsFromTitlebar,

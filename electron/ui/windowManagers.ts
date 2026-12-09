@@ -106,7 +106,7 @@ export class MainWindowManager {
     const isDark = themeMode === 'dark' || (themeMode === 'system' && nativeTheme.shouldUseDarkColors);
 
     const win = new BrowserWindow({
-      width: 600, height: 430, minWidth: 560, minHeight: 380, center: true, frame: false, transparent: false,
+      width: 616, height: 486, minWidth: 580, minHeight: 440, center: true, frame: false, transparent: false,
       backgroundColor: isDark ? '#1E1E1F' : '#F5F5F7', show: false, icon: createWindowAppIcon(this.deps.getSnapshot()?.status ?? 'unset'), title: 'AI 专线',
       webPreferences: { preload: getPreloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
     });

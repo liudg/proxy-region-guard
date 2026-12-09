@@ -2,7 +2,7 @@ export type ActiveTab = 'claude' | 'antigravity' | 'settings';
 export type SettingsSubTab = 'general' | 'claude' | 'paths' | 'logs';
 export type FeedbackScope = 'ag' | 'claude' | 'global' | 'update';
 export interface FeedbackMessage { ok: boolean; text: string; }
-export type PendingAgConfirm = 'restart' | 'kill' | null;
+export type PendingAgConfirm = 'restart' | 'risky-launch' | 'risky-restart' | 'kill' | null;
 export type PendingClaudeConfirm =
   | { type: 'kill' }
   | { type: 'restore-locale' }
