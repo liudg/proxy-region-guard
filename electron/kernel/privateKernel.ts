@@ -8,6 +8,7 @@ import * as yaml from 'js-yaml';
 import { PrivateChannelId, PrivateChannelState } from '../../src/shared/types';
 import { BridgeUpstreamTarget, Ipv4ProxyBridge } from '../bridge';
 import { extractSnapshotTransportHosts, isLocalPortListening, MihomoEndpoint, mihomoRequest, NodeSnapshot, readYaml, SubscriptionCatalog } from '../clash';
+import { canonicalizeWinFsPathLower } from '../system';
 import {
   allocateFreeLoopbackPort, atomicWriteJsonSync, buildMihomoKernelConfig, errorText, getEffectiveMihomoPort,
   getLocalPortOwnerPids, isKernelPidAlive, KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES, PortOwnershipError,
@@ -332,7 +333,7 @@ export class PrivateKernel extends EventEmitter {
       const lease = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as KernelLease;
       if (!Number.isInteger(lease.pid) || lease.pid <= 0) throw new Error('私有内核进程记录无效');
       if (isKernelPidAlive(lease.pid)) {
-        if (!this.saved || lease.revision !== this.saved.revision || path.resolve(lease.executable).toLowerCase() !== path.resolve(this.executable).toLowerCase()) {
+        if (!this.saved || lease.revision !== this.saved.revision || canonicalizeWinFsPathLower(lease.executable) !== canonicalizeWinFsPathLower(this.executable)) {
           throw new Error('已有私有内核与保存的配置版本不一致');
         }
         await verifyKernelProcessIdentity(this.directory, this.executable, lease);
@@ -373,7 +374,7 @@ export class PrivateKernel extends EventEmitter {
       const lease = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as KernelLease;
       if (Number.isInteger(lease.pid) && lease.pid > 0 && lease.revision === pending.revision) {
         if (isKernelPidAlive(lease.pid)) {
-          if (path.resolve(lease.executable).toLowerCase() !== path.resolve(this.executable).toLowerCase()) {
+          if (canonicalizeWinFsPathLower(lease.executable) !== canonicalizeWinFsPathLower(this.executable)) {
             throw new Error('未提交切换内核的可执行路径与当前卫士内核不一致');
           }
           await verifyKernelProcessIdentity(this.directory, this.executable, lease);
@@ -707,6 +708,17 @@ export class PrivateKernel extends EventEmitter {
       fs.rmSync(path.join(this.directory, 'kernel.previous.log'), { force: true });
       fs.renameSync(logPath, path.join(this.directory, 'kernel.previous.log'));
     }
+    const logStartOffset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+    const readBootLogTail = (): string => {
+      try {
+        if (!fs.existsSync(logPath)) return '';
+        const size = fs.statSync(logPath).size;
+        if (size <= logStartOffset) return '';
+        const len = Math.min(2048, size - logStartOffset), buf = Buffer.alloc(len), fd = fs.openSync(logPath, 'r');
+        try { fs.readSync(fd, buf, 0, len, size - len); } finally { fs.closeSync(fd); }
+        return buf.toString('utf8').trim().replace(/\s+/g, ' ');
+      } catch { return ''; }
+    };
     const log = fs.openSync(logPath, 'a');
     let child: ChildProcess;
     try { child = spawn(this.executable, ['-d', revDir, '-f', path.join(revDir, 'config.yaml')], { windowsHide: true, detached: true, stdio: ['ignore', log, log] }); }
@@ -730,19 +742,24 @@ export class PrivateKernel extends EventEmitter {
         if (!this.booting) this.unexpectedExit(`私有内核退出：${sig || code}`);
       });
 
-      let lastError: unknown, lastRebindAt = Date.now(), pollIdx = 0;
-      const deadline = lastRebindAt + 15000, pollDelays = [15, 30, 60, 100, 150];
+      let lastError: unknown, lastRebindAt = Date.now(), rebindCount = 0, pollIdx = 0;
+      const deadline = lastRebindAt + 25000, pollDelays = [15, 30, 60, 100, 150];
       while (Date.now() < deadline) {
         if (this.stopped || startupSig.aborted) throw Object.assign(new Error('私有内核启动已取消'), { name: 'AbortError' });
-        if (child.exitCode !== null || child.signalCode !== null) throw new Error('私有内核在启动期间退出，请查看内核日志');
+        if (child.exitCode !== null || child.signalCode !== null) {
+          const tail = readBootLogTail();
+          throw new Error(tail ? `私有内核在启动期间退出，请查看内核日志（${tail}）` : '私有内核在启动期间退出，请查看内核日志');
+        }
         try { await this.verifyListener(true, startupSig); lastError = null; break; }
         catch (error) {
           if (this.stopped || startupSig.aborted) throw Object.assign(new Error('私有内核启动已取消'), { name: 'AbortError' });
           lastError = error;
-          if (Date.now() - lastRebindAt >= 1200 && this.lease && !(error instanceof PortOwnershipError) && !(await isLocalPortListening(mihomoPort, 300, startupSig))) {
+          const rebindGapMs = rebindCount === 0 ? 3000 : 4000;
+          if (rebindCount < 3 && Date.now() - lastRebindAt >= rebindGapMs && this.lease && !(error instanceof PortOwnershipError) && !(await isLocalPortListening(mihomoPort, 300, startupSig))) {
             const pipeReady = await mihomoRequest(this.lease.endpoint, '/configs', 'GET', undefined, startupSig, 1000).then(() => true, () => false);
-            if (pipeReady && this.lease && !this.stopped && !startupSig.aborted) {
+            if (pipeReady && this.lease && !this.stopped && !startupSig.aborted && !(await isLocalPortListening(mihomoPort, 200, startupSig))) {
               lastRebindAt = Date.now();
+              rebindCount++;
               const payload = fs.readFileSync(path.join(revDir, 'config.yaml'), 'utf8');
               await mihomoRequest(this.lease.endpoint, '/configs?force=true', 'PUT', { payload }, startupSig, 5000).catch(() => undefined);
             }
@@ -750,7 +767,11 @@ export class PrivateKernel extends EventEmitter {
           await delay(pollDelays[Math.min(pollIdx++, pollDelays.length - 1)], undefined, { signal: startupSig }).catch(() => undefined);
         }
       }
-      if (lastError) throw lastError;
+      if (lastError) {
+        const tail = readBootLogTail();
+        if (tail && lastError instanceof Error && !lastError.message.includes('内核日志')) lastError.message = `${lastError.message}（内核日志：${tail}）`;
+        throw lastError;
+      }
       await this.ensureIpv4BridgeStarted(saved);
       listenerVerified = true;
       if (!skipForwardingProbe) await this.verifyForwarding(startupSig);

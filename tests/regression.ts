@@ -19,7 +19,7 @@ import { signUpdateManifest, verifyUpdateManifestSignature } from '../electron/u
 import { getTargetServiceVerificationError, isValidIpAddress } from '../src/shared/probeValidation';
 import { isWindowsLocaleMatchingCountry } from '../src/shared/timezones';
 import { UpdateReleaseManifest, validateUpdateManifestStructure } from '../src/shared/updateManifest';
-import { assertPortReleased, closeServer, freePort, listen, root, until, writeVergeProfile } from './consensus/testHarness';
+import { assertPortReleased, closeServer, freePort, listen, root, stageMihomoCore, until, writeVergeProfile } from './consensus/testHarness';
 import { validateSnapshots } from './snapshotValidation';
 import { validateWindowsLocaleHandling } from './winLocaleValidation';
 
@@ -58,7 +58,7 @@ async function run(): Promise<void> {
     return void app.exit(0);
   }
 
-  fs.cpSync(path.resolve('resources/mihomo'), core, { recursive: true });
+  stageMihomoCore(core);
   await validateWindowsLocaleHandling(root, core);
   const store = new ConfigStore();
   validateSnapshots(root);

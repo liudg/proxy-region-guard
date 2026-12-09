@@ -1,15 +1,14 @@
 import { app } from 'electron';
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { verifyClaudeIpv4Enforcement } from './consensus/claudeIpv4Enforcement';
 import { verifyMultiSourceConsensus } from './consensus/multiSourceConsensus';
 import { verifyLocalNetClientAndKernelRecovery } from './consensus/netClientAndKernelRecovery';
-import { root, shutdownAllServices } from './consensus/testHarness';
+import { root, shutdownAllServices, stageMihomoCore } from './consensus/testHarness';
 import { verifyTransportHostsAndPureSafety } from './consensus/transportAndPureSafety';
 
 async function run(): Promise<void> {
   const coreDir = path.join(root, 'core');
-  fs.cpSync(path.resolve('resources/mihomo'), coreDir, { recursive: true });
+  stageMihomoCore(coreDir);
   verifyTransportHostsAndPureSafety();
   await verifyLocalNetClientAndKernelRecovery(coreDir);
   await verifyMultiSourceConsensus(coreDir);

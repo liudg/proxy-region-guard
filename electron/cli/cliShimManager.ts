@@ -56,7 +56,18 @@ export function normalizeCanonicalWinDir(rawDir: string): string {
   } else if (!path.isAbsolute(expanded)) return '';
   try {
     const resolved = path.resolve(expanded).replace(/[\\/]+$/, '');
-    try { if (fs.existsSync(resolved)) return fs.realpathSync.native(resolved).replace(/[\\/]+$/, ''); } catch { /* lexical fallback */ }
+    try {
+      if (fs.existsSync(resolved)) return fs.realpathSync.native(resolved).replace(/[\\/]+$/, '');
+      const tail: string[] = [];
+      let cur = resolved;
+      while (true) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+        if (fs.existsSync(cur)) return path.join(fs.realpathSync.native(cur), ...tail).replace(/[\\/]+$/, '');
+      }
+    } catch { /* lexical fallback */ }
     return resolved;
   } catch { return ''; }
 }
@@ -176,7 +187,13 @@ export class CliShimManager {
   private pathSyncError: string | null = null;
   private lastMergedRegistryPath: string | null = null;
   private inspectCache: CachedInspectBase | null = null;
+  private defaultSyncOverrides: Partial<Pick<SyncCliShimsOptions, 'userDataDir' | 'registrySubKeyOverride' | 'skipBroadcastSettingChange'>> | null = null;
   private syncQueue: Promise<SyncCliShimsResult> = Promise.resolve({ shimsDir: '', userPathRegistered: false, activeCommands: [], pathSyncError: null });
+
+  public setDefaultSyncOverrides(overrides: Partial<Pick<SyncCliShimsOptions, 'userDataDir' | 'registrySubKeyOverride' | 'skipBroadcastSettingChange'>> | null): void {
+    this.defaultSyncOverrides = overrides;
+    this.inspectCache = null;
+  }
 
   public getShimsDir(userDataDir = app.getPath('userData')): string { return path.join(userDataDir, 'shims'); }
   public isUserPathRegistered(): boolean { return this.userPathRegistered; }
@@ -246,7 +263,8 @@ export class CliShimManager {
   }
 
   public sync(options: SyncCliShimsOptions): Promise<SyncCliShimsResult> {
-    const next = this.syncQueue.then(() => this.syncInternal(options), () => this.syncInternal(options));
+    const merged: SyncCliShimsOptions = this.defaultSyncOverrides ? { ...this.defaultSyncOverrides, ...options } : options;
+    const next = this.syncQueue.then(() => this.syncInternal(merged), () => this.syncInternal(merged));
     this.syncQueue = next;
     return next;
   }

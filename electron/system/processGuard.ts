@@ -34,22 +34,39 @@ export interface CachedProcessSnapshot { entries: RunningProcEntry[]; readAt: nu
 const canonPathCache = new Map<string, { val: string; exp: number }>();
 
 export function canonicalizeWinFsPathLower(rawPath: string): string {
-  const trimmed = rawPath.trim();
+  const trimmed = rawPath.trim().replace(/^"+|"+$/g, '').trim();
   if (!trimmed) return '';
   const now = Date.now(), hit = canonPathCache.get(trimmed);
   if (hit && hit.exp > now) return hit.val;
-  let val: string;
+  const resolved = path.resolve(trimmed);
+  let canonical = resolved, exists = false;
   try {
-    const resolved = fs.existsSync(trimmed) ? fs.realpathSync.native(trimmed) : path.resolve(trimmed);
-    val = resolved.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-  } catch {
-    val = path.resolve(trimmed).replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    if (fs.existsSync(resolved)) {
+      canonical = fs.realpathSync.native(resolved);
+      exists = true;
+    } else {
+      const tail: string[] = [];
+      let cur = resolved;
+      while (true) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+        if (fs.existsSync(cur)) {
+          canonical = path.join(fs.realpathSync.native(cur), ...tail);
+          break;
+        }
+      }
+    }
+  } catch { canonical = resolved; }
+  const val = canonical.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  if (exists) {
+    if (canonPathCache.size >= 512) {
+      const oldest = canonPathCache.keys().next().value;
+      if (oldest !== undefined) canonPathCache.delete(oldest);
+    }
+    canonPathCache.set(trimmed, { val, exp: now + 30_000 });
   }
-  if (canonPathCache.size >= 512) {
-    const oldest = canonPathCache.keys().next().value;
-    if (oldest !== undefined) canonPathCache.delete(oldest);
-  }
-  canonPathCache.set(trimmed, { val, exp: now + 30_000 });
   return val;
 }
 

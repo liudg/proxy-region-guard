@@ -291,9 +291,16 @@ namespace ProxyRegionGuard.CliShim {
             int size = 0;
             GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
             if (size <= 0) return;
-            IntPtr buf = Marshal.AllocHGlobal(size);
-            try { if (GetExtendedTcpTable(buf, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0) == 0) onTable(buf, Marshal.ReadInt32(buf)); }
-            finally { Marshal.FreeHGlobal(buf); }
+            for (int attempt = 0; attempt < 4; attempt++) {
+                int alloc = size + 1024;
+                IntPtr buf = Marshal.AllocHGlobal(alloc);
+                try {
+                    size = alloc;
+                    uint rc = GetExtendedTcpTable(buf, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
+                    if (rc == 0) { onTable(buf, Marshal.ReadInt32(buf)); return; }
+                    if (rc != 122 || size <= 0) return;
+                } finally { Marshal.FreeHGlobal(buf); }
+            }
         }
 
         private static int[] GetLocalTcpPortOwnerPids(int port) {

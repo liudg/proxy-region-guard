@@ -113,6 +113,14 @@ export function rawHttpRequest(port: number, payload: string | ((sock: net.Socke
 }
 
 const KEEP_LOCALES = new Set(['zh-CN.pak', 'en-US.pak']);
+export function stageMihomoCore(destDir: string, srcDir = path.resolve('resources/mihomo')): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  fs.copyFileSync(path.join(srcDir, 'manifest.json'), path.join(destDir, 'manifest.json'));
+  const srcExe = path.join(srcDir, 'guard-mihomo.exe'), dstExe = path.join(destDir, 'guard-mihomo.exe');
+  fs.rmSync(dstExe, { force: true });
+  try { fs.linkSync(srcExe, dstExe); } catch { fs.copyFileSync(srcExe, dstExe); }
+}
+
 export function stageElectronShellFast(rawFs: typeof fs, srcDir: string, destDir: string, cacheDir = path.join(root, '.electron-shell-cache')): void {
   const walk = (from: string, to: string, useHardlink: boolean, inLocales = false) => {
     rawFs.mkdirSync(to, { recursive: true });

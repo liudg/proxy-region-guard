@@ -1,5 +1,6 @@
 import { build } from 'esbuild';
 import { generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
+import fs from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -59,7 +60,10 @@ function generateSelfSignedTestCert(dnsNames, ipv4List) {
 
 const FATAL_BANNER = `(() => { let fatal = false; const exitFail = () => { try { require('electron').app.exit(1); } catch { process.exit(1); } }; const fail = (type, tag, err) => { process.exitCode = 1; if (fatal) return; fatal = true; console.error(tag, err); if (process.listenerCount(type) > 1) { setTimeout(exitFail, 8000).unref(); return; } setImmediate(exitFail); }; process.on('uncaughtException', (err) => fail('uncaughtException', '[uncaughtException]', err)); process.on('unhandledRejection', (err) => fail('unhandledRejection', '[unhandledRejection]', err)); })();`;
 
-const directory = await mkdtemp(path.join(tmpdir(), 'guard-regression-'));
+const isCi = process.env.GUARD_CI === '1' || process.env.GITHUB_ACTIONS === 'true';
+const rawTmpRoot = isCi && process.env.RUNNER_TEMP && fs.existsSync(process.env.RUNNER_TEMP) ? process.env.RUNNER_TEMP : tmpdir();
+const baseTmpDir = fs.realpathSync.native(rawTmpRoot);
+const directory = await mkdtemp(path.join(baseTmpDir, 'guard-regression-'));
 try {
   compileGuardCliShim(path.resolve('dist-electron'));
   const singleMode = Boolean(process.argv[2]);
@@ -112,6 +116,14 @@ try {
 
   if (singleMode) {
     process.exitCode = await runEntry(0, entries[0], true);
+  } else if (isCi) {
+    let failedCode = 0;
+    for (let idx = 0; idx < entries.length; idx++) {
+      console.log(`\n=== [${entries[idx]}] ===`);
+      const code = await runEntry(idx, entries[idx], true);
+      if (code !== 0) { failedCode = code; break; }
+    }
+    process.exitCode = failedCode;
   } else {
     let nextIdx = 0, failedCode = 0;
     const worker = async () => {
@@ -125,6 +137,6 @@ try {
     process.exitCode = failedCode;
   }
 } finally {
-  if (path.dirname(path.resolve(directory)) !== path.resolve(tmpdir())) throw new Error('测试临时目录超出预期范围');
+  if (path.dirname(path.resolve(directory)) !== path.resolve(baseTmpDir)) throw new Error('测试临时目录超出预期范围');
   await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

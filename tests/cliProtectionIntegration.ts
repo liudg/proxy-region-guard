@@ -1,6 +1,6 @@
 import { app } from 'electron';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -16,9 +16,9 @@ import { readIsShimsInUserPath } from '../electron/cli';
 import { GuardCoordinator } from '../electron/guard';
 import { PrivateProxyService } from '../electron/kernel';
 import { requestTextViaProxy } from '../electron/net';
-import { ConfigStore, GeoIpService, isClaudeCodeRuntimeCommandLine, isPidAlive, resolveWindowsPowerShellExe } from '../electron/system';
+import { canonicalizeWinFsPathLower, ConfigStore, GeoIpService, isClaudeCodeRuntimeCommandLine, isPidAlive, resolveWindowsPowerShellExe } from '../electron/system';
 import { validateDedicatedCliCommand } from '../src/shared/cliCommands';
-import { closeServer, freePort, listen, regAddValue, regDeleteTree, regQueryRaw, root, until, writeVergeProfile } from './consensus/testHarness';
+import { closeServer, freePort, listen, regAddValue, regDeleteTree, regQueryRaw, root, stageMihomoCore, until, writeVergeProfile } from './consensus/testHarness';
 
 const tlsCertPath = process.env.GUARD_TEST_TLS_CERT, tlsKeyPath = process.env.GUARD_TEST_TLS_KEY;
 assert.ok(tlsCertPath && tlsKeyPath, 'CLI 集成测试需要测试 TLS 证书');
@@ -96,7 +96,7 @@ async function run(): Promise<void> {
   console.log('通过：CLI 命令白名单与 Node/Bun 入口脚本精确匹配（防误杀宿主 npm / codex / tsserver）');
 
   const coreDir = path.join(root, 'core');
-  fs.cpSync(path.resolve('resources/mihomo'), coreDir, { recursive: true });
+  stageMihomoCore(coreDir);
   const geo = new GeoIpService();
   await geo.init(process.cwd());
 
@@ -249,10 +249,11 @@ async function run(): Promise<void> {
       autoCheckUpdates: false, alertSoundEnabled: false,
     });
     coordinator = new GuardCoordinator(store, geo, new ClashMonitor(vergeDir), privateProxies, { timeZoneKeyPath: tzKey, geoKeyPath: geoKey, retryAttempts: 1 });
+    coordinator.cliShims.setDefaultSyncOverrides({ userDataDir: root, registrySubKeyOverride: envSubKey, skipBroadcastSettingChange: true });
 
     const shimsDir = coordinator.cliShims.getShimsDir(root);
-    const baseSyncOpts = { userDataDir: root, claudeCliEnabled: true, claudeDedicatedPort: claudePort, dedicatedCliCommands: ['codex', 'my-agent'], antigravityDedicatedPort: agPort, skipBroadcastSettingChange: true };
-    await coordinator.cliShims.sync({ ...baseSyncOpts, registrySubKeyOverride: envSubKey });
+    const baseSyncOpts = { userDataDir: root, claudeCliEnabled: true, claudeDedicatedPort: claudePort, dedicatedCliCommands: ['codex', 'my-agent'], antigravityDedicatedPort: agPort, registrySubKeyOverride: envSubKey, skipBroadcastSettingChange: true };
+    await coordinator.cliShims.sync(baseSyncOpts);
     assert.equal(await readIsShimsInUserPath(shimsDir, envSubKey), true);
     assert.ok(regQueryRaw(envRegFull, 'Path').includes('%USERPROFILE%\\CustomBin'));
 
@@ -278,8 +279,22 @@ async function run(): Promise<void> {
       activeClaudeCommands: new Map(), activeDedicatedCommands: new Map(), pathEnvOverride: `${fakeSystemShadowDir};${shimsDir};${realCliBinDir}`,
     });
     assert.equal(shadowedStatus.claudeCli.shimReady, false);
-    assert.equal(shadowedStatus.claudeCli.shadowedByPath?.toLowerCase(), fakeShadowClaude.toLowerCase());
+    assert.equal(canonicalizeWinFsPathLower(shadowedStatus.claudeCli.shadowedByPath || ''), canonicalizeWinFsPathLower(fakeShadowClaude));
     assert.match(coordinator.cliShims.getPathSyncError() || '', /遮蔽/);
+    try {
+      const shortRoot = execFileSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:GUARD_SHORT_TARGET).ShortPath'], {
+        env: { ...process.env, GUARD_SHORT_TARGET: root }, encoding: 'utf8', windowsHide: true,
+      }).trim();
+      if (shortRoot && shortRoot.toLowerCase() !== root.toLowerCase()) {
+        const shortShadowDir = path.join(shortRoot, 'fake-hklm-bin', 'AnthropicClaude'), shortShimsDir = path.join(shortRoot, 'shims'), shortRealDir = path.join(shortRoot, 'real-cli-bin');
+        assert.equal(canonicalizeWinFsPathLower(path.join(shortRoot, 'nonexistent-child', 'claude.exe')), canonicalizeWinFsPathLower(path.join(root, 'nonexistent-child', 'claude.exe')));
+        const shortStatus = coordinator.cliShims.inspectCommandsStatus({
+          userDataDir: shortRoot, claudeCliEnabled: true, dedicatedCliCommands: ['codex', 'my-agent'],
+          activeClaudeCommands: new Map(), activeDedicatedCommands: new Map(), pathEnvOverride: `${shortShadowDir};${shortShimsDir};${shortRealDir}`,
+        });
+        assert.equal(canonicalizeWinFsPathLower(shortStatus.claudeCli.shadowedByPath || ''), canonicalizeWinFsPathLower(fakeShadowClaude));
+      }
+    } catch { /* volume disables 8.3 short names */ }
     await coordinator.cliShims.sync(baseSyncOpts);
     console.log('通过：伴生 .cmd/claude-code 垫片部署、PowerShell 免执行策略兼容与系统级 HKLM PATH 遮蔽红灯检测');
 
@@ -446,7 +461,8 @@ async function run(): Promise<void> {
       userDataDir: root, claudeCliEnabled: true, dedicatedCliCommands: [], activeClaudeCommands: new Map(),
       activeDedicatedCommands: new Map(), pathEnvOverride: `${shimsDir};${process.env.PATH || ''}`,
     }).claudeCli.detectedTargetPath;
-    if (hostNativeClaudePath && fs.existsSync(hostNativeClaudePath) && !hostNativeClaudePath.toLowerCase().startsWith(realCliBinDir.toLowerCase())) {
+    const realCliBinPrefix = `${canonicalizeWinFsPathLower(realCliBinDir)}\\`;
+    if (hostNativeClaudePath && fs.existsSync(hostNativeClaudePath) && !canonicalizeWinFsPathLower(hostNativeClaudePath).startsWith(realCliBinPrefix)) {
       const isolatedClaudeCfgDir = path.join(root, 'isolated-real-claude-config'), isolatedRealBinDir = path.join(root, 'isolated-real-native-bin');
       fs.mkdirSync(isolatedClaudeCfgDir, { recursive: true }); fs.mkdirSync(isolatedRealBinDir, { recursive: true });
       const linkedExe = path.join(isolatedRealBinDir, 'claude-code.exe');

@@ -9,7 +9,7 @@ import * as yaml from 'js-yaml';
 import { PrivateChannelId } from '../../src/shared/types';
 import { BUILTIN_TRACE_ENDPOINTS, MihomoEndpoint, mihomoRequest, NodeSnapshot, selectProbeEndpointsForTransportHosts, snapshotFingerprint } from '../clash';
 import { requestTextViaProxy } from '../net';
-import { atomicWriteJsonSync, callWin32Helper, queryWin32ProcessDetailsBatch, resolveWindowsPowerShellExe, sha256FileChunkedSync } from '../system';
+import { atomicWriteJsonSync, callWin32Helper, canonicalizeWinFsPathLower, queryWin32ProcessDetailsBatch, resolveWindowsPowerShellExe, sha256FileChunkedSync } from '../system';
 
 const execute = promisify(execFile);
 export { atomicWriteJsonSync };
@@ -70,7 +70,12 @@ export async function verifyKernelProcessIdentity(directory: string, executable:
   if (!identity) throw new Error('私有内核进程已退出');
   if (!identity.executablePath || !identity.commandLine) throw new Error('无法读取私有内核进程身份，请检查进程访问权限');
   const configuration = path.join(directory, lease.revision, 'config.yaml');
-  if (identity.executablePath.toLowerCase() !== executable.toLowerCase() || !identity.commandLine.toLowerCase().includes(configuration.toLowerCase())) {
+  const cmdLower = identity.commandLine.replace(/\//g, '\\').toLowerCase();
+  const rawCfgLower = configuration.replace(/\//g, '\\').toLowerCase(), canonCfgLower = canonicalizeWinFsPathLower(configuration);
+  if (
+    canonicalizeWinFsPathLower(identity.executablePath) !== canonicalizeWinFsPathLower(executable) ||
+    (!cmdLower.includes(rawCfgLower) && (!canonCfgLower || !cmdLower.includes(canonCfgLower)))
+  ) {
     throw new Error('私有内核进程身份不匹配');
   }
 }
