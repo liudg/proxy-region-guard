@@ -23,7 +23,11 @@ Windows 专属代理通道与防泄露管理工具，为 **Claude（桌面端 + 
 
 ## 安装与运行
 
-需要 Windows x64 和 Node.js。首次安装依赖后运行：
+### 终端用户（Windows 安装版）
+从 GitHub Releases 下载并运行 **`ProxyRegionGuard-Setup-vX.Y.Z-win32-x64.exe`**，默认安装至 `C:\Program Files\ProxyRegionGuard` 并自动创建开始菜单与桌面快捷方式。后续支持应用内 Ed25519 验签增量热更新（同步刷新系统版本号）；卸载可在 Windows「设置 → 应用」中一键执行，自动停止本应用进程与私有内核、移除开机自启计划任务与用户 `PATH` 垫片，并可选择是否彻底清空 `%APPDATA%\proxy-region-guard`。
+
+### 源码开发与打包
+需要 Windows x64、Node.js（打包安装程序需安装 Inno Setup 6：`winget install JRSoftware.InnoSetup`）。首次安装依赖后运行：
 
 ```powershell
 npm ci
@@ -38,7 +42,7 @@ npm run dev           # 开发运行
 npm run build         # 构建前后端与原生 CLI 垫片
 npm run launch        # 运行已有构建
 npm test              # 独立目录全量真实回归测试
-npm run package       # 输出 Windows 发行包与签名增量包到 release/
+npm run package       # 输出 Windows 安装包、全量包与签名热更包到 release/
 ```
 
 ## 验证

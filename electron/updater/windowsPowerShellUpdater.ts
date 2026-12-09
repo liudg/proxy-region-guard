@@ -8,6 +8,8 @@ import { quoteWindowsArg, quoteWindowsCommandLine, resolveWindowsPowerShellExe }
 import { getRawFs } from '../utils/rawFs';
 
 export { resolveWindowsPowerShellExe, quoteWindowsArg, quoteWindowsCommandLine };
+export const WINDOWS_INSTALLER_APP_ID = '{B4F7E6A2-8C31-4E5D-9A1B-6D2F0E8A4C73}';
+export const WINDOWS_INSTALLER_UNINSTALL_REG_KEY = `HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${WINDOWS_INSTALLER_APP_ID}_is1`;
 
 const argumentValue = (argv: readonly string[], prefix: string): string =>
   argv.find((arg) => arg.startsWith(prefix))?.slice(prefix.length).trim().replace(/^"+|"+$/g, '') || '';
@@ -103,6 +105,7 @@ export function buildWindowsUpdatePowerShellScript(): string {
     '$fromVer = $env:GUARD_UPD_FROM_VER; $toVer = $env:GUARD_UPD_TO_VER; $stagedAsar = $env:GUARD_UPD_STAGED_ASAR; $stagedMmdb = $env:GUARD_UPD_STAGED_MMDB; $stagedZip = $env:GUARD_UPD_STAGED_ZIP',
     '$expectedAsarSha = $env:GUARD_UPD_ASAR_SHA256; $expectedMmdbSha = $env:GUARD_UPD_MMDB_SHA256; $expectedZipSha = $env:GUARD_UPD_ZIP_SHA256',
     '$stageDir = $env:GUARD_UPD_STAGE_DIR; $readyFile = $env:GUARD_UPD_READY_FILE; $diagnosticFile = $env:GUARD_UPD_DIAGNOSTIC_FILE; $skipRelaunch = $env:GUARD_UPD_SKIP_RELAUNCH -eq "1"',
+    `$uninstallRegKey = if ($env:GUARD_UPD_UNINSTALL_REG_KEY) { $env:GUARD_UPD_UNINSTALL_REG_KEY } else { '${WINDOWS_INSTALLER_UNINSTALL_REG_KEY}' }`,
     '$defaultBootMs = if ($readyFile) { 12000 } else { 2200 }; $bootCheckMs = if ($env:GUARD_UPD_BOOT_CHECK_MS) { [int]$env:GUARD_UPD_BOOT_CHECK_MS } else { $defaultBootMs }',
     '$waitExitAttempts = if ($env:GUARD_UPD_WAIT_EXIT_ATTEMPTS) { [int]$env:GUARD_UPD_WAIT_EXIT_ATTEMPTS } else { 48 }',
     'function Quote-WinArg([string]$Value) { if ([string]::IsNullOrEmpty($Value)) { return \'""\' }; if ($Value -notmatch \'[\\s"]\') { return $Value }; return \'"\' + [regex]::Replace([regex]::Replace($Value, \'(\\\\*)"\', \'$1$1\\"\'), \'(\\\\+)$\', \'$1$1\') + \'"\' }',
@@ -208,6 +211,20 @@ export function buildWindowsUpdatePowerShellScript(): string {
     '    }',
     '  }',
     '}',
+    'function Sync-InstallerDisplayVersion {',
+    '  if (-not $uninstallRegKey -or -not $toVer) { return }',
+    '  try {',
+    '    if (-not (Test-Path -LiteralPath $uninstallRegKey)) { return }',
+    '    $props = Get-ItemProperty -LiteralPath $uninstallRegKey -ErrorAction Stop',
+    '    $instLoc = [string]$props.InstallLocation',
+    '    if ([string]::IsNullOrWhiteSpace($instLoc)) { return }',
+    '    if (-not [string]::Equals((Resolve-FullDir $instLoc), (Resolve-FullDir $appDir), [StringComparison]::OrdinalIgnoreCase)) { return }',
+    '    Set-ItemProperty -LiteralPath $uninstallRegKey -Name "DisplayVersion" -Value $toVer -ErrorAction Stop',
+    '    if ($toVer -match "^(\\d+)\\.(\\d+)") { Set-ItemProperty -LiteralPath $uninstallRegKey -Name "VersionMajor" -Value ([int]$Matches[1]) -ErrorAction SilentlyContinue; Set-ItemProperty -LiteralPath $uninstallRegKey -Name "VersionMinor" -Value ([int]$Matches[2]) -ErrorAction SilentlyContinue }',
+    '    Write-UpdateEvent "reg-version-synced" "已同步 Windows 卸载项版本号至 $toVer"',
+    '  } catch { Write-UpdateEvent "reg-version-sync-warn" $_.Exception.Message }',
+    '}',
+    'Sync-InstallerDisplayVersion',
     'Write-UpdateEvent "complete" "更新完成 $fromVer -> $toVer"; Cleanup-ExtractArtifact; Cleanup-ReadyFile',
     'foreach ($bak in @($asarBak, $mmdbBak, $exeBak)) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }',
     'if ($stageDir -and (Test-Path -LiteralPath $stageDir)) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }',

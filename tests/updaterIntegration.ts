@@ -1,14 +1,14 @@
 import { app } from 'electron';
 import assert from 'node:assert/strict';
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { buildEncodedPowerShellLaunch, decideDeliveryAndMmdb, readUpdateFailureReason, resolveWindowsPowerShellExe, writeUpdateReadyFile } from '../electron/updater';
+import { buildEncodedPowerShellLaunch, decideDeliveryAndMmdb, readUpdateFailureReason, resolveWindowsPowerShellExe, WINDOWS_INSTALLER_APP_ID, writeUpdateReadyFile } from '../electron/updater';
 import { getRawFs } from '../electron/utils/rawFs';
 import { normalizeSemverString, UpdateReleaseManifest, validateUpdateManifestStructure } from '../src/shared/updateManifest';
-import { root, stageElectronShellFast, until } from './consensus/testHarness';
+import { regAddValue, regDeleteTree, regQueryRaw, root, stageElectronShellFast, until } from './consensus/testHarness';
 
 const fs = getRawFs();
 const children: ChildProcess[] = [];
@@ -57,59 +57,73 @@ async function runCase(name: string, fixture: string, shellDirectory: string): P
     fs.renameSync(exe, `${exe}.unavailable`);
   }
 
-  const { encodedCommand, scriptGzB64 } = buildEncodedPowerShellLaunch();
-  const updater = spawn(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand], {
-    env: {
-      ...env, GUARD_UPD_SCRIPT_GZ: scriptGzB64, GUARD_UPD_PID: String(name === 'wrong-process' ? original.child : name === 'launch-failure' ? 0 : original.pid),
-      GUARD_UPD_MODE: 'asar', GUARD_UPD_APP_DIR: appDirectory, GUARD_UPD_RES_DIR: resources, GUARD_UPD_EXE_PATH: exe,
-      GUARD_UPD_FROM_VER: '1.0.0', GUARD_UPD_TO_VER: '2.0.0', GUARD_UPD_STAGED_ASAR: payload, GUARD_UPD_ASAR_SHA256: hash,
-      GUARD_UPD_STAGE_DIR: stage, GUARD_UPD_READY_FILE: path.join(directory, 'ready.ok'), GUARD_UPD_DIAGNOSTIC_FILE: diagnostic,
-      GUARD_UPD_BOOT_CHECK_MS: name === 'timeout' ? '2200' : '8000', GUARD_UPD_WAIT_EXIT_ATTEMPTS: '1',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-  });
-  children.push(updater);
-  let output = '';
-  updater.stdout?.on('data', (d) => { output += d; });
-  updater.stderr?.on('data', (d) => { output += d; });
-  const exitCode = await new Promise<number | null>((resolve, reject) => {
-    const timer = setTimeout(() => { updater.kill(); reject(new Error(`更新脚本超时：${output}`)); }, 40000);
-    updater.once('error', reject);
-    updater.once('exit', (code) => { clearTimeout(timer); resolve(code); });
-  });
+  const testRegSubKey = (name === 'success' || name === 'timeout') ? `Software\\ProxyRegionGuardUpdaterRegTest-${process.pid}-${name}-${randomUUID().slice(0, 8)}` : '';
+  const testRegFull = testRegSubKey ? `HKCU\\${testRegSubKey}` : '';
+  if (testRegFull) {
+    regAddValue(testRegFull, 'DisplayVersion', '1.0.0');
+    regAddValue(testRegFull, 'InstallLocation', name === 'timeout' ? `${appDirectory}\\` : `${path.join(root, 'unrelated-install-dir')}\\`);
+  }
 
-  const events = fs.readFileSync(diagnostic, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
-  const records = processRecords(directory);
-  if (name === 'wrong-process') {
-    assert.equal(exitCode, 1);
-    assert.equal(alive(original.pid), true);
-    assert.equal(alive(original.child), true);
-    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(resources, 'app.asar'))).digest('hex'), oldHash);
-    assert.ok(events.some((e) => e.phase === 'updater-failed' && e.message.includes('路径不匹配')));
-    return console.log('通过：拒绝终止路径不匹配的真实进程，应用包保持完整');
-  }
-  assert.equal(alive(original.pid), false, '旧版本必须退出');
-  assert.equal(alive(original.child), true, '旧版本启动的外部进程必须保留');
-  assert.equal(exitCode, name === 'success' ? 0 : 2, `${output}\n${JSON.stringify(events)}`);
-  const installedHash = createHash('sha256').update(fs.readFileSync(path.join(resources, 'app.asar'))).digest('hex');
-  if (name === 'success') {
-    assert.equal(installedHash, hash);
-    assert.ok(events.some((e) => e.phase === 'complete'));
-  } else {
-    assert.equal(installedHash, oldHash);
-    assert.ok(events.some((e) => e.phase === (name === 'timeout' ? 'boot-timeout' : name === 'launch-failure' ? 'launch-failed' : 'boot-failed')));
-    assert.ok(events.some((e) => e.phase === 'rollback-complete'));
-    if (name === 'launch-failure') {
-      assert.ok(events.find((e) => e.phase === 'launch-failed').message.length > 20);
-      return console.log('通过：可执行文件缺失时保留系统启动异常并恢复应用包');
+  try {
+    const { encodedCommand, scriptGzB64 } = buildEncodedPowerShellLaunch();
+    const updater = spawn(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand], {
+      env: {
+        ...env, GUARD_UPD_SCRIPT_GZ: scriptGzB64, GUARD_UPD_PID: String(name === 'wrong-process' ? original.child : name === 'launch-failure' ? 0 : original.pid),
+        GUARD_UPD_MODE: 'asar', GUARD_UPD_APP_DIR: appDirectory, GUARD_UPD_RES_DIR: resources, GUARD_UPD_EXE_PATH: exe,
+        GUARD_UPD_FROM_VER: '1.0.0', GUARD_UPD_TO_VER: '2.0.0', GUARD_UPD_STAGED_ASAR: payload, GUARD_UPD_ASAR_SHA256: hash,
+        GUARD_UPD_STAGE_DIR: stage, GUARD_UPD_READY_FILE: path.join(directory, 'ready.ok'), GUARD_UPD_DIAGNOSTIC_FILE: diagnostic,
+        GUARD_UPD_BOOT_CHECK_MS: name === 'timeout' ? '2200' : '8000', GUARD_UPD_WAIT_EXIT_ATTEMPTS: '1',
+        ...(testRegSubKey ? { GUARD_UPD_UNINSTALL_REG_KEY: `HKCU:\\${testRegSubKey}` } : {}),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    children.push(updater);
+    let output = '';
+    updater.stdout?.on('data', (d) => { output += d; });
+    updater.stderr?.on('data', (d) => { output += d; });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => { updater.kill(); reject(new Error(`更新脚本超时：${output}`)); }, 40000);
+      updater.once('error', reject);
+      updater.once('exit', (code) => { clearTimeout(timer); resolve(code); });
+    });
+
+    const events = fs.readFileSync(diagnostic, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    const records = processRecords(directory);
+    if (name === 'wrong-process') {
+      assert.equal(exitCode, 1);
+      assert.equal(alive(original.pid), true);
+      assert.equal(alive(original.child), true);
+      assert.equal(createHash('sha256').update(fs.readFileSync(path.join(resources, 'app.asar'))).digest('hex'), oldHash);
+      assert.ok(events.some((e) => e.phase === 'updater-failed' && e.message.includes('路径不匹配')));
+      return console.log('通过：拒绝终止路径不匹配的真实进程，应用包保持完整');
     }
-    const updated = records.find((r) => r.updated)!;
-    assert.ok(updated);
-    assert.equal(alive(updated.child), true, '回滚后新版启动的外部进程必须保留');
-    await until(() => fs.existsSync(path.join(directory, 'rollback-reason.txt')), 15000, 60, '等待超时：回滚原因显示');
-    assert.match(fs.readFileSync(path.join(directory, 'rollback-reason.txt'), 'utf8'), name === 'timeout' ? /超时/ : /EISDIR|EPERM|EACCES/);
+    assert.equal(alive(original.pid), false, '旧版本必须退出');
+    assert.equal(alive(original.child), true, '旧版本启动的外部进程必须保留');
+    assert.equal(exitCode, name === 'success' ? 0 : 2, `${output}\n${JSON.stringify(events)}`);
+    const installedHash = createHash('sha256').update(fs.readFileSync(path.join(resources, 'app.asar'))).digest('hex');
+    if (name === 'success') {
+      assert.equal(installedHash, hash);
+      assert.ok(events.some((e) => e.phase === 'complete'));
+      if (testRegFull) assert.match(regQueryRaw(testRegFull, 'DisplayVersion'), /REG_SZ\s+1\.0\.0/, 'InstallLocation 不匹配时绝不可篡改卸载项版本号');
+    } else {
+      assert.equal(installedHash, oldHash);
+      assert.ok(events.some((e) => e.phase === (name === 'timeout' ? 'boot-timeout' : name === 'launch-failure' ? 'launch-failed' : 'boot-failed')));
+      assert.ok(events.some((e) => e.phase === 'rollback-complete'));
+      if (testRegFull) assert.match(regQueryRaw(testRegFull, 'DisplayVersion'), /REG_SZ\s+1\.0\.0/, '更新回滚时绝不可篡改卸载项版本号');
+      if (name === 'launch-failure') {
+        assert.ok(events.find((e) => e.phase === 'launch-failed').message.length > 20);
+        return console.log('通过：可执行文件缺失时保留系统启动异常并恢复应用包');
+      }
+      const updated = records.find((r) => r.updated)!;
+      assert.ok(updated);
+      assert.equal(alive(updated.child), true, '回滚后新版启动的外部进程必须保留');
+      await until(() => fs.existsSync(path.join(directory, 'rollback-reason.txt')), 15000, 60, '等待超时：回滚原因显示');
+      assert.match(fs.readFileSync(path.join(directory, 'rollback-reason.txt'), 'utf8'), name === 'timeout' ? /超时/ : /EISDIR|EPERM|EACCES/);
+    }
+    console.log(`通过：${name}，实际替换应用包，验证诊断结果及外部子进程存活`);
+  } finally {
+    if (testRegFull) regDeleteTree(testRegFull);
   }
-  console.log(`通过：${name}，实际替换应用包，验证诊断结果及外部子进程存活`);
 }
 
 const APP_EXE_NAME = 'AI 专线.exe';
@@ -174,39 +188,164 @@ async function runFullZipUpdateCase(fixture: string, shellDirectory: string): Pr
   const original = processRecords(directory)[0];
   assert.equal(original.exeName, APP_EXE_NAME);
 
-  const { encodedCommand, scriptGzB64 } = buildEncodedPowerShellLaunch();
-  const updater = spawn(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand], {
-    env: {
-      ...env, GUARD_UPD_SCRIPT_GZ: scriptGzB64, GUARD_UPD_PID: String(original.pid),
-      GUARD_UPD_MODE: 'full-zip', GUARD_UPD_APP_DIR: appDirectory, GUARD_UPD_RES_DIR: resources, GUARD_UPD_EXE_PATH: appExe,
-      GUARD_UPD_FROM_VER: '2.1.0', GUARD_UPD_TO_VER: '2.1.1', GUARD_UPD_STAGED_ZIP: zipPath, GUARD_UPD_ZIP_SHA256: zipHash,
-      GUARD_UPD_STAGE_DIR: stage, GUARD_UPD_READY_FILE: path.join(directory, 'ready.ok'), GUARD_UPD_DIAGNOSTIC_FILE: diagnostic,
-      GUARD_UPD_BOOT_CHECK_MS: '12000', GUARD_UPD_WAIT_EXIT_ATTEMPTS: '1',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-  });
-  children.push(updater);
-  let output = '';
-  updater.stdout?.on('data', (d) => { output += d; });
-  updater.stderr?.on('data', (d) => { output += d; });
-  const exitCode = await new Promise<number | null>((resolve, reject) => {
-    const timer = setTimeout(() => { updater.kill(); reject(new Error(`full-zip 更新脚本超时：${output}`)); }, 90000);
-    updater.once('error', reject);
-    updater.once('exit', (code) => { clearTimeout(timer); resolve(code); });
-  });
-  const events = fs.readFileSync(diagnostic, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
-  assert.equal(exitCode, 0, `${output}\n${JSON.stringify(events)}`);
-  assert.equal(alive(original.pid), false);
-  assert.equal(alive(original.child), true);
-  assert.equal(fs.existsSync(appExe), true);
-  assert.equal(createHash('sha256').update(fs.readFileSync(path.join(resources, 'app.asar'))).digest('hex'), expectedAsarHash);
-  const relaunched = processRecords(directory).find((r) => r.updated);
-  assert.equal(relaunched?.exeName, APP_EXE_NAME);
-  console.log('通过：full-zip 全量更新成功覆盖安装并重新拉起 AI 专线.exe');
+  const matchedRegSubKey = `Software\\ProxyRegionGuardUpdaterRegTest-${process.pid}-fullzip-${randomUUID().slice(0, 8)}`;
+  const matchedRegFull = `HKCU\\${matchedRegSubKey}`;
+  regAddValue(matchedRegFull, 'DisplayVersion', '2.1.0');
+  regAddValue(matchedRegFull, 'InstallLocation', `${appDirectory}\\`);
+
+  try {
+    const { encodedCommand, scriptGzB64 } = buildEncodedPowerShellLaunch();
+    const updater = spawn(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand], {
+      env: {
+        ...env, GUARD_UPD_SCRIPT_GZ: scriptGzB64, GUARD_UPD_PID: String(original.pid),
+        GUARD_UPD_MODE: 'full-zip', GUARD_UPD_APP_DIR: appDirectory, GUARD_UPD_RES_DIR: resources, GUARD_UPD_EXE_PATH: appExe,
+        GUARD_UPD_FROM_VER: '2.1.0', GUARD_UPD_TO_VER: '2.1.1', GUARD_UPD_STAGED_ZIP: zipPath, GUARD_UPD_ZIP_SHA256: zipHash,
+        GUARD_UPD_STAGE_DIR: stage, GUARD_UPD_READY_FILE: path.join(directory, 'ready.ok'), GUARD_UPD_DIAGNOSTIC_FILE: diagnostic,
+        GUARD_UPD_BOOT_CHECK_MS: '12000', GUARD_UPD_WAIT_EXIT_ATTEMPTS: '1',
+        GUARD_UPD_UNINSTALL_REG_KEY: `HKCU:\\${matchedRegSubKey}`,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    children.push(updater);
+    let output = '';
+    updater.stdout?.on('data', (d) => { output += d; });
+    updater.stderr?.on('data', (d) => { output += d; });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => { updater.kill(); reject(new Error(`full-zip 更新脚本超时：${output}`)); }, 90000);
+      updater.once('error', reject);
+      updater.once('exit', (code) => { clearTimeout(timer); resolve(code); });
+    });
+    const events = fs.readFileSync(diagnostic, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(exitCode, 0, `${output}\n${JSON.stringify(events)}`);
+    assert.equal(alive(original.pid), false);
+    assert.equal(alive(original.child), true);
+    assert.equal(fs.existsSync(appExe), true);
+    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(resources, 'app.asar'))).digest('hex'), expectedAsarHash);
+    const relaunched = processRecords(directory).find((r) => r.updated);
+    assert.equal(relaunched?.exeName, APP_EXE_NAME);
+    assert.ok(events.some((e) => e.phase === 'reg-version-synced'), '匹配安装路径的卸载项必须同步 DisplayVersion');
+    assert.match(regQueryRaw(matchedRegFull, 'DisplayVersion'), /REG_SZ\s+2\.1\.1/);
+    console.log('通过：full-zip 全量更新成功覆盖安装、重新拉起 AI 专线.exe 并同步卸载项版本号');
+  } finally {
+    regDeleteTree(matchedRegFull);
+  }
+}
+
+async function verifyInstallerOpsAndMetadata(): Promise<void> {
+  const installerDir = path.join(process.cwd(), 'build', 'installer');
+  const issPath = path.join(installerDir, 'setup.iss');
+  const islPath = path.join(installerDir, 'ChineseSimplified.isl');
+  const opsPath = path.join(installerDir, 'guard-installer-ops.ps1');
+  for (const file of [issPath, islPath, opsPath]) {
+    const buf = fs.readFileSync(file);
+    assert.ok(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf, `${path.basename(file)} 必须携带 UTF-8 BOM 以兼容英文系统`);
+  }
+  const issText = fs.readFileSync(issPath, 'utf8');
+  assert.ok(issText.includes(`AppId={${WINDOWS_INSTALLER_APP_ID}\r\n`) || issText.includes(`AppId={${WINDOWS_INSTALLER_APP_ID}\n`), 'setup.iss 的 AppId 必须与更新器卸载键常量一致');
+  assert.ok(issText.includes('DefaultDirName={autopf}\\ProxyRegionGuard'), '默认安装目录必须为纯英文 ProxyRegionGuard');
+  assert.ok(issText.includes('UninstallDisplayName=AI 专线'));
+  assert.ok(issText.includes('PrivilegesRequired=admin'));
+
+  const nodeBin = process.env.GUARD_TEST_NODE!;
+  assert.ok(nodeBin && fs.existsSync(nodeBin));
+  const instRoot = path.join(root, '安装卸载 [中文 路径]');
+  const fakeAppDir = path.join(instRoot, 'ProxyRegionGuard');
+  const fakeUserData = path.join(instRoot, 'user-data', 'proxy-region-guard');
+  const fakeShimsDir = path.join(fakeUserData, 'shims');
+  const fakeBinDir = path.join(fakeUserData, 'bin');
+  const fakeUpdatesDir = path.join(fakeUserData, 'updates');
+  const externalDir = path.join(instRoot, 'external-dir');
+  for (const d of [fakeAppDir, fakeShimsDir, fakeBinDir, fakeUpdatesDir, externalDir]) fs.mkdirSync(d, { recursive: true });
+
+  const fakeMainExe = path.join(fakeAppDir, APP_EXE_NAME);
+  const fakeHelperExe = path.join(fakeBinDir, '.guard-win32-helper.exe');
+  const externalExe = path.join(externalDir, 'external-worker.exe');
+  fs.copyFileSync(nodeBin, fakeMainExe);
+  fs.copyFileSync(nodeBin, fakeHelperExe);
+  fs.copyFileSync(nodeBin, externalExe);
+
+  const spawnedChildPidFile = path.join(instRoot, 'spawned-external-child.pid');
+  const psEnvBase = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
+  const regRootSubKey = `Software\\ProxyRegionGuardInstallTest-${process.pid}-${randomUUID().slice(0, 8)}`;
+  const regRootFull = `HKCU\\${regRootSubKey}`, envSubKey = `${regRootSubKey}\\Environment`, runSubKey = `${regRootSubKey}\\Run`;
+  const envFull = `HKCU\\${envSubKey}`, runFull = `HKCU\\${runSubKey}`;
+
+  const localProcs: ChildProcess[] = [];
+  let externalChildPid = 0;
+  try {
+    const fakeMain = spawn(fakeMainExe, [
+      '-e',
+      `const fs = require('node:fs'); const { spawn } = require('node:child_process'); const c = spawn(process.argv[1], ['-e', 'setTimeout(()=>{}, 60000)'], { detached: true, stdio: 'ignore', windowsHide: true }); c.unref(); fs.writeFileSync(process.argv[2], String(c.pid)); setTimeout(()=>{}, 60000);`,
+      externalExe,
+      spawnedChildPidFile,
+    ], { stdio: 'ignore', windowsHide: true });
+    const fakeHelper = spawn(fakeHelperExe, ['-e', 'setTimeout(()=>{}, 60000)'], { stdio: 'ignore', windowsHide: true });
+    const externalProc = spawn(externalExe, ['-e', 'setTimeout(()=>{}, 60000)'], { stdio: 'ignore', windowsHide: true });
+    localProcs.push(fakeMain, fakeHelper, externalProc);
+    await until(() => fs.existsSync(spawnedChildPidFile), 10000, 50, '等待模拟主进程拉起外部子进程');
+    externalChildPid = Number(fs.readFileSync(spawnedChildPidFile, 'utf8').trim());
+    assert.ok(externalChildPid > 4 && alive(externalChildPid));
+    trackedPids.add(externalChildPid);
+
+    execFileSync(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', opsPath], {
+      windowsHide: true, timeout: 25000,
+      env: { ...psEnvBase, GUARD_INST_ACTION: 'stop-processes', GUARD_INST_APP_DIR: fakeAppDir, GUARD_INST_USER_DATA_DIR: fakeUserData },
+    });
+    assert.equal(alive(fakeMain.pid!), false, '目标安装目录下的 AI 专线.exe 必须被精确停止');
+    assert.equal(alive(fakeHelper.pid!), false, '目标数据目录下的 .guard-win32-helper.exe 必须被精确停止');
+    assert.equal(alive(externalProc.pid!), true, '外部目录进程必须毫发无损');
+    assert.equal(alive(externalChildPid), true, '由应用拉起的外部子进程必须保持存活（严禁 taskkill /T 误杀）');
+
+    regAddValue(envFull, 'Path', `%USERPROFILE%\\Tools;${fakeShimsDir};C:\\OtherBin`, 'REG_EXPAND_SZ');
+    regAddValue(runFull, 'ProxyRegionGuard', `"${fakeMainExe}" --autostart`, 'REG_SZ');
+    fs.writeFileSync(path.join(fakeUserData, 'guard-config.json'), JSON.stringify({ themeMode: 'light' }), 'utf8');
+    fs.writeFileSync(path.join(fakeUserData, 'cli-session-endpoint.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(fakeUserData, 'lockfile'), '', 'utf8');
+    fs.writeFileSync(path.join(fakeShimsDir, 'claude.exe'), 'shim', 'utf8');
+    fs.writeFileSync(path.join(fakeUpdatesDir, 'stale.bin'), 'upd', 'utf8');
+
+    // 模式 A：卸载时保留用户配置（仍必须清除 PATH、Run 项、shims、bin、updates、锁文件）
+    execFileSync(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', opsPath], {
+      windowsHide: true, timeout: 25000,
+      env: {
+        ...psEnvBase, GUARD_INST_ACTION: 'cleanup-uninstall', GUARD_INST_APP_DIR: fakeAppDir, GUARD_INST_USER_DATA_DIR: fakeUserData,
+        GUARD_INST_PURGE_DATA: '0', GUARD_INST_ENV_REG_SUBKEY: envSubKey, GUARD_INST_RUN_REG_SUBKEY: runSubKey,
+        GUARD_INST_SKIP_BROADCAST: '1', GUARD_INST_SKIP_TASK_DELETE: '1',
+      },
+    });
+    const pathQuery = regQueryRaw(envFull, 'Path');
+    assert.match(pathQuery, /REG_EXPAND_SZ/, '清理用户 PATH 后必须保持 REG_EXPAND_SZ 类型不破坏环境变量');
+    assert.ok(!pathQuery.toLowerCase().includes(fakeShimsDir.toLowerCase()), '旧 shims 目录必须从用户 PATH 移除');
+    assert.ok(pathQuery.includes('%USERPROFILE%\\Tools') && pathQuery.includes('C:\\OtherBin'), '其他用户 PATH 条目必须完整保留');
+    assert.throws(() => regQueryRaw(runFull, 'ProxyRegionGuard'), '自启 Run 注册表值必须被清除');
+    assert.equal(fs.existsSync(fakeShimsDir), false, '保留配置模式仍必须清除 shims 垫片目录');
+    assert.equal(fs.existsSync(fakeBinDir), false, '保留配置模式仍必须清除 bin 目录');
+    assert.equal(fs.existsSync(fakeUpdatesDir), false, '保留配置模式仍必须清除 updates 目录');
+    assert.equal(fs.existsSync(path.join(fakeUserData, 'cli-session-endpoint.json')), false);
+    assert.equal(fs.existsSync(path.join(fakeUserData, 'lockfile')), false);
+    assert.equal(fs.existsSync(path.join(fakeUserData, 'guard-config.json')), true, '保留配置模式下 guard-config.json 必须保留');
+
+    // 模式 B：卸载时彻底清空用户数据目录（零残留）
+    execFileSync(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', opsPath], {
+      windowsHide: true, timeout: 25000,
+      env: {
+        ...psEnvBase, GUARD_INST_ACTION: 'cleanup-uninstall', GUARD_INST_APP_DIR: fakeAppDir, GUARD_INST_USER_DATA_DIR: fakeUserData,
+        GUARD_INST_PURGE_DATA: '1', GUARD_INST_ENV_REG_SUBKEY: envSubKey, GUARD_INST_RUN_REG_SUBKEY: runSubKey,
+        GUARD_INST_SKIP_BROADCAST: '1', GUARD_INST_SKIP_TASK_DELETE: '1',
+      },
+    });
+    assert.equal(fs.existsSync(fakeUserData), false, '彻底清除模式必须完全删除用户数据目录');
+    console.log('通过：安装/卸载脚本 UTF-8 BOM、AppId 同步、精确路径进程停机隔离、PATH/自启清理及保留/清空双模式卸载全部验证通过');
+  } finally {
+    regDeleteTree(regRootFull);
+    for (const p of localProcs) if (p.exitCode === null) try { p.kill(); } catch { /* ignore */ }
+    if (externalChildPid > 4 && alive(externalChildPid)) try { process.kill(externalChildPid); } catch { /* ignore */ }
+  }
 }
 
 async function run(): Promise<void> {
   await app.whenReady();
+  await verifyInstallerOpsAndMetadata();
   await verifyNativeShellDeliveryGate();
   const readyFile = path.join(root, 'atomic-ready.ok'), readyArgs = [`--update-ready-file=${readyFile}`];
   writeUpdateReadyFile(readyArgs);

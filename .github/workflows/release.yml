@@ -103,7 +103,29 @@ jobs:
           node scripts/generate-release-notes.mjs --tag $env:REL_TAG --out release/release-notes.md
           Get-Content release/release-notes.md
 
-      - name: Package green distribution, ASAR hot-update & signed latest.json
+      - name: Ensure Inno Setup 6 compiler (ISCC.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "无法定位 Inno Setup 6 编译器 ISCC.exe" }
+          "INNO_SETUP_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using Inno Setup compiler: $iscc"
+
+      - name: Package Windows installer, full zip, ASAR hot-update & signed latest.json
         env:
           UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY }}
           REL_VERSION: ${{ steps.meta.outputs.version }}
@@ -151,6 +173,7 @@ jobs:
           prerelease: ${{ contains(steps.meta.outputs.version, '-') }}
           fail_on_unmatched_files: true
           files: |
+            release/ProxyRegionGuard-Setup-v${{ steps.meta.outputs.version }}-win32-x64.exe
             release/ProxyRegionGuard-v${{ steps.meta.outputs.version }}-win32-x64.zip
             release/app-v${{ steps.meta.outputs.version }}.asar.gz
             release/geolite2-country.mmdb.gz

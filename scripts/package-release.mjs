@@ -13,6 +13,45 @@ const gzipAsync = promisify(zlib.gzip);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const APP_DIST_DIR_NAME = 'ProxyRegionGuard-win32-x64';
 const APP_EXE_NAME = 'AI 专线.exe';
+
+function resolveInnoSetupCompiler() {
+  const fromArg = getArgValue('--iscc');
+  const fromEnv = (process.env.INNO_SETUP_ISCC || '').trim();
+  const directCandidates = [
+    fromArg,
+    fromEnv,
+    'C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe',
+    'C:\\Program Files\\Inno Setup 6\\ISCC.exe',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Inno Setup 6', 'ISCC.exe') : '',
+  ].filter(Boolean);
+  for (const candidate of directCandidates) {
+    if (fs.existsSync(candidate)) return path.resolve(candidate);
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('where.exe', ['iscc.exe'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 4000 });
+      const first = out.split(/\r?\n/).map((s) => s.trim()).find((s) => s && fs.existsSync(s));
+      if (first) return path.resolve(first);
+    } catch { /* not on PATH */ }
+  }
+  return '';
+}
+
+async function buildWindowsInstallerAsync({ isccExe, issPath, icoPath, sourceDir, outputDir, outputBaseName, appVersion, windowsNumericVersion }) {
+  const args = [
+    `/DAppVersion=${appVersion}`,
+    `/DWinNumericVersion=${windowsNumericVersion}`,
+    `/DSourceDir=${sourceDir}`,
+    `/DOutputDir=${outputDir}`,
+    `/DOutputBaseFilename=${outputBaseName}`,
+    `/DIconFile=${icoPath}`,
+    issPath,
+  ];
+  await execFileAsync(isccExe, args, { windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  const exePath = path.join(outputDir, `${outputBaseName}.exe`);
+  if (!fs.existsSync(exePath)) throw new Error(`Inno Setup 编译完成但未生成安装包: ${exePath}`);
+  return exePath;
+}
 const { parseSemver: parseSemverRaw, buildUpdateSignaturePayload, validateUpdateManifestStructure, BUILTIN_UPDATE_PUBLIC_KEY_SPKI_B64 } = loadUpdateManifestModuleSync();
 
 function parseVersionStrict(raw) {
@@ -157,7 +196,18 @@ async function main() {
   const noKillRunning = process.argv.includes('--no-kill-running');
   const allowKillClaude = process.argv.includes('--allow-kill-claude');
   const noRelaunch = process.argv.includes('--no-relaunch');
+  const skipInstaller = process.argv.includes('--skip-installer');
   const isCiEnv = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' || process.env.GUARD_CI === '1';
+
+  const installerScriptPath = path.join(rootDir, 'build', 'installer', 'setup.iss');
+  const installerOpsPath = path.join(rootDir, 'build', 'installer', 'guard-installer-ops.ps1');
+  if (!fs.existsSync(installerOpsPath)) throw new Error(`未找到安装/卸载运维脚本: ${installerOpsPath}`);
+  let isccExe = '';
+  if (!skipInstaller) {
+    if (!fs.existsSync(installerScriptPath)) throw new Error(`未找到 Inno Setup 安装脚本: ${installerScriptPath}`);
+    isccExe = resolveInnoSetupCompiler();
+    if (!isccExe) throw new Error('未找到 Inno Setup 6 编译器 (ISCC.exe)，请安装 Inno Setup 6（如 winget install JRSoftware.InnoSetup）或通过 --iscc / INNO_SETUP_ISCC 指定路径');
+  }
 
   const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf-8'));
   const { normalized: appVersion, windowsNumericVersion } = parseVersionStrict(getArgValue('--version') || rootPkg.version);
@@ -237,6 +287,7 @@ async function main() {
     if (!fs.existsSync(mmdbSrc)) throw new Error(`未找到离线 GeoIP 数据库: ${mmdbSrc}`);
     const mmdbOutPath = path.join(targetResourcesDir, 'geolite2-country.mmdb');
     fs.copyFileSync(mmdbSrc, mmdbOutPath);
+    fs.copyFileSync(installerOpsPath, path.join(targetResourcesDir, 'guard-installer-ops.ps1'));
     fs.writeFileSync(path.join(targetResourcesDir, 'shell-meta.json'), JSON.stringify({ shellVersion: appVersion, electronVersion }, null, 2), 'utf-8');
 
     console.log('4/7 正在写入可执行文件名称与图标元数据...');
@@ -245,14 +296,22 @@ async function main() {
     await stampExeResourcesWithRetry(stagedDestExe, icoPath, windowsNumericVersion, appVersion);
 
     const zipName = `ProxyRegionGuard-v${appVersion}-win32-x64.zip`, asarGzName = `app-v${appVersion}.asar.gz`, mmdbGzName = 'geolite2-country.mmdb.gz';
+    const installerBaseName = `ProxyRegionGuard-Setup-v${appVersion}-win32-x64`, installerExeName = `${installerBaseName}.exe`;
     const stagedZipPath = path.join(buildStagingRoot, zipName), stagedAsarGzPath = path.join(buildStagingRoot, asarGzName), stagedMmdbGzPath = path.join(buildStagingRoot, mmdbGzName);
-    console.log(`5/7 正在并行压缩全量分发包 (${zipName}) 与增量热更包...`);
-    const [, asarStats, mmdbStats] = await Promise.all([
+    console.log(`5/7 正在并行构建安装程序 (${skipInstaller ? '已跳过' : installerExeName})、全量更新包 (${zipName}) 与增量热更包...`);
+    const [, asarStats, mmdbStats, stagedInstallerPath] = await Promise.all([
       createUtf8ZipArchiveAsync(stagedAppDir, stagedZipPath),
       gzipFileAsync(asarOutPath, stagedAsarGzPath),
       gzipFileAsync(mmdbOutPath, stagedMmdbGzPath),
+      skipInstaller
+        ? Promise.resolve('')
+        : buildWindowsInstallerAsync({
+          isccExe, issPath: installerScriptPath, icoPath, sourceDir: stagedAppDir, outputDir: buildStagingRoot,
+          outputBaseName: installerBaseName, appVersion, windowsNumericVersion,
+        }),
     ]);
     const zipStats = computeFileSha256Sync(stagedZipPath);
+    const installerStats = stagedInstallerPath ? computeFileSha256Sync(stagedInstallerPath) : null;
 
     console.log('6/7 正在生成更新元数据清单 (latest.json) 与 Ed25519 数字签名...');
     const dlBase = `https://github.com/${repoSlug}/releases/download/v${appVersion}`;
@@ -304,7 +363,14 @@ async function main() {
       throw err;
     }
 
-    for (const [src, name] of [[stagedZipPath, zipName], [stagedAsarGzPath, asarGzName], [stagedMmdbGzPath, mmdbGzName], [stagedLatestPath, 'latest.json']]) {
+    const publishAssets = [
+      [stagedZipPath, zipName],
+      [stagedAsarGzPath, asarGzName],
+      [stagedMmdbGzPath, mmdbGzName],
+      [stagedLatestPath, 'latest.json'],
+      ...(stagedInstallerPath ? [[stagedInstallerPath, installerExeName]] : []),
+    ];
+    for (const [src, name] of publishAssets) {
       const dst = path.join(releaseRoot, name);
       fs.rmSync(dst, { force: true, maxRetries: 3, retryDelay: 100 });
       fs.renameSync(src, dst);
@@ -312,7 +378,7 @@ async function main() {
     fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 
     if (!outDirArg) {
-      const keep = new Set([APP_DIST_DIR_NAME, zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot)]);
+      const keep = new Set([APP_DIST_DIR_NAME, zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot), ...(stagedInstallerPath ? [installerExeName] : [])]);
       if (resolvedNotesFile && path.dirname(resolvedNotesFile).toLowerCase() === releaseRoot.toLowerCase()) keep.add(path.basename(resolvedNotesFile));
       for (const entry of fs.readdirSync(releaseRoot)) {
         if (!keep.has(entry)) fs.rmSync(path.join(releaseRoot, entry), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -330,7 +396,7 @@ async function main() {
       } catch (e) { console.warn('⚠️ 自动重新拉起 AI 专线失败:', e); }
     }
 
-    console.log(`\n✅ 正式发布包构建完成！\n   程序目录: ${appOutDir}${relaunched ? ' (已重开至托盘)' : ''}\n   全量包:   ${path.join(releaseRoot, zipName)} (${(zipStats.size / 1048576).toFixed(2)} MB)\n   热更包:   ${path.join(releaseRoot, asarGzName)} (${(asarStats.size / 1024).toFixed(1)} KB)\n   清单:     ${path.join(releaseRoot, 'latest.json')}`);
+    console.log(`\n✅ 正式发布包构建完成！\n   程序目录: ${appOutDir}${relaunched ? ' (已重开至托盘)' : ''}${installerStats ? `\n   安装程序: ${path.join(releaseRoot, installerExeName)} (${(installerStats.size / 1048576).toFixed(2)} MB)` : ''}\n   全量包:   ${path.join(releaseRoot, zipName)} (${(zipStats.size / 1048576).toFixed(2)} MB)\n   热更包:   ${path.join(releaseRoot, asarGzName)} (${(asarStats.size / 1024).toFixed(1)} KB)\n   清单:     ${path.join(releaseRoot, 'latest.json')}`);
   } finally {
     fs.rmSync(buildStagingRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
