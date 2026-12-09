@@ -1,17 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { validateDedicatedCliCommand } from '../../shared/cliCommands';
 import { isValidIsoCountryCode } from '../../shared/countries';
 import { getTargetServiceVerificationError } from '../../shared/probeValidation';
 import { DEFAULT_CHINA_REGION_CODE, DEFAULT_CHINA_TIMEZONE_ID, isWindowsLocaleReadable } from '../../shared/timezones';
 import { AppConfig, AppStateSnapshot } from '../../shared/types';
-import { ActiveTab, extractErrorMessage, FeedbackMessage, FeedbackScope, PendingAgConfirm, PendingClaudeConfirm } from './dashboardTypes';
-
-const INSTALL_LABELS = { 'msix-alias': '商店版', 'msix-direct': '商店版', squirrel: '独立安装版', custom: '手动指定', 'not-found': '未安装桌面端' } as const;
-const AG_INSTALL_LABELS = { standard: '自动探测', custom: '手动指定', 'not-found': '未安装桌面端' } as const;
+import { ActiveTab, extractErrorMessage, FeedbackMessage, FeedbackScope, PendingAgConfirm, PendingClaudeConfirm, SettingsSubTab } from './dashboardTypes';
 
 export function useDashboardController() {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('claude');
+  const lastToolTabRef = useRef<Exclude<ActiveTab, 'settings'>>('claude');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
   const [copiedAgIp, setCopiedAgIp] = useState(false);
   const [copiedAgProxy, setCopiedAgProxy] = useState(false);
   const [dedicatedPortInput, setDedicatedPortInput] = useState('27897');
@@ -23,8 +22,6 @@ export function useDashboardController() {
   const [isSwitchingNode, setIsSwitchingNode] = useState(false);
   const [isLaunchingAg, setIsLaunchingAg] = useState(false);
   const [isSwitchingAgNode, setIsSwitchingAgNode] = useState(false);
-  const [agSettingsOpen, setAgSettingsOpen] = useState(false);
-  const [claudeSettingsOpen, setClaudeSettingsOpen] = useState(false);
   const [isUpdatingCli, setIsUpdatingCli] = useState(false);
   const [isActionBusy, setIsActionBusy] = useState(false);
   const [pendingAgConfirm, setPendingAgConfirm] = useState<PendingAgConfirm>(null);
@@ -153,7 +150,7 @@ export function useDashboardController() {
     setIsRefreshingCli(true);
     try {
       setState(await window.guardAPI.refreshCliState());
-      showFeedback(target, true, target === 'claude' ? '已刷新本机 claude CLI 检测与命令垫片' : '已刷新本机 CLI 命令检测与 PATH 垫片');
+      showFeedback(target, true, '已重新扫描本机命令行工具安装状态');
     } catch (err) { notifyError(err, target); }
     finally { setIsRefreshingCli(false); }
   };
@@ -173,15 +170,15 @@ export function useDashboardController() {
 
   const executeSaveDedicatedPort = async (p: number) => {
     setPendingClaudeConfirm(null); setIsSwitchingNode(true);
-    try { if (await updateConfigSafe({ dedicatedProxyPort: p }, 'claude')) showFeedback('claude', true, `Claude 专属监听端口已更新为 127.0.0.1:${p}`); }
+    try { if (await updateConfigSafe({ dedicatedProxyPort: p }, 'claude')) showFeedback('claude', true, `已将 Claude 本地端口更新为 127.0.0.1:${p}`); }
     finally { setIsSwitchingNode(false); }
   };
 
   const handleSaveDedicatedPort = async () => {
     if (!state) return;
     const p = Number(dedicatedPortInput);
-    if (!Number.isInteger(p) || p < 1024 || p > 65535) return showFeedback('claude', false, '专属监听端口需在 1024 - 65535 之间');
-    if (p === state.config.antigravityDedicatedPort) return showFeedback('claude', false, `端口 ${p} 已被专属代理通道占用，请指定不同端口`);
+    if (!Number.isInteger(p) || p < 1024 || p > 65535) return showFeedback('claude', false, '端口号需在 1024 - 65535 之间');
+    if (p === state.config.antigravityDedicatedPort) return showFeedback('claude', false, `端口 ${p} 已被其他工具占用，请换一个端口`);
     if (p === state.config.dedicatedProxyPort) return;
     if (state.claudeState.running || state.claudeState.authorizedSession) return void setPendingClaudeConfirm({ type: 'change-port', port: p });
     await executeSaveDedicatedPort(p);
@@ -191,7 +188,7 @@ export function useDashboardController() {
     setPendingClaudeConfirm(null); setIsSwitchingNode(true);
     try {
       if (await updateConfigSafe({ claudeForceIpv4: enabled }, 'claude', confirmed ? { confirmTerminateClaude: true } : undefined)) {
-        showFeedback('claude', true, enabled ? '已开启强制仅走 IPv4 出站' : '已关闭强制仅走 IPv4 出站（允许双栈/IPv6 出站）');
+        showFeedback('claude', true, enabled ? '已开启仅使用 IPv4 网络连接' : '已允许同时使用 IPv4 与 IPv6 网络连接');
       }
     } finally { setIsSwitchingNode(false); }
   };
@@ -206,7 +203,8 @@ export function useDashboardController() {
   const executeRestoreChinaLocale = () => {
     if (isActionBusy) return Promise.resolve();
     setPendingClaudeConfirm(null);
-    return runActionResult('claude', setIsActionBusy, () => window.guardAPI.restoreDefaultChinaLocale());
+    const scope: FeedbackScope = activeTab === 'claude' ? 'claude' : 'global';
+    return runActionResult(scope, setIsActionBusy, () => window.guardAPI.restoreDefaultChinaLocale());
   };
   const handleClickRestoreChinaLocale = () => {
     if (!state) return;
@@ -228,11 +226,18 @@ export function useDashboardController() {
     if (state.claudeState.running) return void setPendingClaudeConfirm({ type: 'kill' });
     void executeTerminateClaude();
   };
-  const executeDisableClaudeCli = async () => { setPendingClaudeConfirm(null); await updateConfigSafe({ claudeCliEnabled: false }, 'claude'); };
-  const handleToggleClaudeCli = (enabled: boolean) => {
+  const executeDisableClaudeCli = async () => {
+    setPendingClaudeConfirm(null);
+    if (await updateConfigSafe({ claudeCliEnabled: false }, 'claude')) {
+      showFeedback('claude', true, '已关闭终端 claude 命令保护');
+    }
+  };
+  const handleToggleClaudeCli = async (enabled: boolean) => {
     if (!state || isUpdatingCli) return;
     if (!enabled && state.claudeState.cliSessionCount > 0) return void setPendingClaudeConfirm({ type: 'disable-claude-cli' });
-    void updateConfigSafe({ claudeCliEnabled: enabled }, 'claude');
+    if (await updateConfigSafe({ claudeCliEnabled: enabled }, 'claude')) {
+      showFeedback('claude', true, enabled ? '已开启，新打开的终端窗口直接输入 claude 即可受保护运行' : '已关闭终端 claude 命令保护');
+    }
   };
 
   const handleSelectAntigravityNode = async (nodeName: string | null, profileUid: string | null = null) => {
@@ -245,11 +250,11 @@ export function useDashboardController() {
   const handleSaveAgDedicatedPort = async () => {
     if (!state) return;
     const p = Number(agDedicatedPortInput);
-    if (!Number.isInteger(p) || p < 1024 || p > 65535) return showFeedback('ag', false, '专属监听端口需在 1024 - 65535 之间');
-    if (p === state.config.dedicatedProxyPort) return showFeedback('ag', false, `端口 ${p} 已被 Claude 守护占用，请指定不同端口`);
+    if (!Number.isInteger(p) || p < 1024 || p > 65535) return showFeedback('ag', false, '端口号需在 1024 - 65535 之间');
+    if (p === state.config.dedicatedProxyPort) return showFeedback('ag', false, `端口 ${p} 已被 Claude 占用，请换一个端口`);
     if (p === state.config.antigravityDedicatedPort) return;
     setIsSwitchingAgNode(true);
-    try { if (await updateConfigSafe({ antigravityDedicatedPort: p }, 'ag')) showFeedback('ag', true, `专属代理端口已更新为 127.0.0.1:${p}`); }
+    try { if (await updateConfigSafe({ antigravityDedicatedPort: p }, 'ag')) showFeedback('ag', true, `已将其他工具本地端口更新为 127.0.0.1:${p}`); }
     finally { setIsSwitchingAgNode(false); }
   };
 
@@ -268,18 +273,21 @@ export function useDashboardController() {
   const handleToggleDedicatedCliCommand = async (command: string, enabled: boolean) => {
     if (!state) return;
     const cur = state.config.dedicatedCliCommands;
-    await updateConfigSafe({ dedicatedCliCommands: enabled ? (cur.includes(command) ? cur : [...cur, command]) : cur.filter((c) => c !== command) }, 'ag');
+    const next = await updateConfigSafe({ dedicatedCliCommands: enabled ? (cur.includes(command) ? cur : [...cur, command]) : cur.filter((c) => c !== command) }, 'ag');
+    if (next && enabled) {
+      showFeedback('ag', true, `已开启，新开终端输入 ${command} 将自动走固定线路`);
+    }
   };
 
   const handleAddCustomDedicatedCli = async () => {
     if (!state) return;
     const check = validateDedicatedCliCommand(customCliInput);
     if (!check.ok) return setCustomCliErr(check.error);
-    if (state.config.dedicatedCliCommands.includes(check.command)) return setCustomCliErr(`命令 "${check.command}" 已在接管列表中`);
+    if (state.config.dedicatedCliCommands.includes(check.command)) return setCustomCliErr(`命令 "${check.command}" 已在列表中`);
     setCustomCliErr(null);
     if (await updateConfigSafe({ dedicatedCliCommands: [...state.config.dedicatedCliCommands, check.command] }, 'ag')) {
       setCustomCliInput('');
-      showFeedback('ag', true, `已开启终端 "${check.command}" 命令专属代理接管`);
+      showFeedback('ag', true, `已添加 ${check.command}，新开终端即可自动走固定线路`);
     }
   };
 
@@ -320,48 +328,122 @@ export function useDashboardController() {
     if (isApplyingUpdate || state?.updateState.status === 'applying') return;
     setUpdateModalOpen(false); setPendingUpdateConfirm(false);
   };
+
   const handleSwitchMainTab = (nextTab: ActiveTab) => {
+    if (nextTab !== 'settings') lastToolTabRef.current = nextTab;
     setPendingAgConfirm(null); setPendingClaudeConfirm(null); setPendingUpdateConfirm(false); setActiveTab(nextTab);
+  };
+
+  const handleToggleSettingsFromTitlebar = () => {
+    if (activeTab === 'settings') handleSwitchMainTab(lastToolTabRef.current);
+    else handleSwitchMainTab('settings');
+  };
+
+  const openSettingsSection = (sub: SettingsSubTab) => {
+    setSettingsSubTab(sub);
+    handleSwitchMainTab('settings');
   };
 
   if (!state) return { ready: false as const };
 
-  const { config, winLocale, clashInfo, claudeState, antigravityState, cliState, updateState } = state;
+  const { config, winLocale, claudeState, antigravityState, cliState, updateState } = state;
   const isAlreadyChinaDefaultLocale = isWindowsLocaleReadable(winLocale) && winLocale.regionCode.toUpperCase() === DEFAULT_CHINA_REGION_CODE && winLocale.timeZoneId.toLowerCase() === DEFAULT_CHINA_TIMEZONE_ID.toLowerCase();
-  const clashHeaderBadgeText = clashInfo.profileGroups.length > 1
-    ? `${clashInfo.connected ? 'Clash 在线' : '本地订阅'} · ${clashInfo.profileGroups.length} 组 / ${clashInfo.availableNodes.length} 节点`
-    : clashInfo.connected ? `Clash 在线 (${clashInfo.availableNodes.length} 节点)`
-    : clashInfo.availableNodes.length > 0 ? `本地订阅 (${clashInfo.availableNodes.length} 节点)`
-    : '未找到 Clash 订阅';
 
   const claudeVerificationError = claudeState.nodeProbe ? getTargetServiceVerificationError(claudeState.nodeProbe) : null;
   const claudeFallbackDetectedCode = claudeState.nodeProbe
     ? [claudeState.nodeProbe.claudeTraceCountryCode, claudeState.nodeProbe.claudeTraceLoc, claudeState.nodeProbe.countryCode].find(isValidIsoCountryCode)?.toUpperCase() ?? null
     : null;
 
+  const unexpectedIpv6 = Boolean(config.claudeForceIpv4 && claudeState.nodeProbe?.claudeTraceIp?.includes(':'));
+  const claudeLineOk = Boolean(claudeState.proxyCountryCode && config.selectedClashNode && !claudeVerificationError && !unexpectedIpv6);
+  const claudeNeedsTz = Boolean(claudeLineOk && (!claudeState.winRegionMatched || !claudeState.winTimeZoneMatched));
+
+  const claudeSubtitle = claudeState.verificationFailure
+    ? '网络波动重连中'
+    : claudeState.running
+    ? '保护运行中'
+    : claudeState.envReady
+    ? `${claudeState.proxyCountryName || '海外'} · 已就绪`
+    : claudeState.isProbingNode
+    ? '正在检测线路...'
+    : !config.selectedClashNode
+    ? '点击开始设置'
+    : claudeNeedsTz
+    ? '差一步：对齐时区'
+    : '线路需调整';
+
+  const claudeDotClass = claudeState.verificationFailure
+    ? 'checking'
+    : claudeState.running
+    ? 'running'
+    : claudeState.envReady
+    ? 'ready'
+    : claudeState.isProbingNode
+    ? 'checking'
+    : !config.selectedClashNode
+    ? 'Idle'
+    : claudeNeedsTz
+    ? 'external'
+    : 'locked';
+
+  const agSubtitle = antigravityState.running && antigravityState.proxiedSession
+    ? '固定线路运行中'
+    : antigravityState.running
+    ? '需重启生效'
+    : antigravityState.isProbingNode
+    ? '正在检测线路...'
+    : config.antigravityClashNode && state.privateChannels.antigravity.phase === 'ready'
+    ? `${antigravityState.nodeProbe?.countryName || '固定线路'} · 已就绪`
+    : !config.antigravityClashNode
+    ? '待选固定线路'
+    : '线路连接异常';
+
+  const agDotClass = antigravityState.running && antigravityState.proxiedSession
+    ? 'running'
+    : antigravityState.running
+    ? 'external'
+    : state.privateChannels.antigravity.phase === 'ready'
+    ? 'ready'
+    : !config.antigravityClashNode
+    ? 'Idle'
+    : 'locked';
+
+  const enabledCliCount = config.dedicatedCliCommands.length;
+  const cliSubtitle = cliState.totalDedicatedActiveSessions > 0
+    ? `${cliState.totalDedicatedActiveSessions} 个终端在用`
+    : enabledCliCount > 0
+    ? `${config.dedicatedCliCommands.slice(0, 2).join(' / ')} · 开 ${enabledCliCount} 项`
+    : 'codex / gemini 等';
+
+  const cliDotClass = cliState.totalDedicatedActiveSessions > 0
+    ? 'running'
+    : config.antigravityClashNode && enabledCliCount > 0 && state.privateChannels.antigravity.phase === 'ready'
+    ? 'ready'
+    : 'Idle';
+
+  const statusSummaryText = claudeState.running
+    ? '保护运行中'
+    : claudeState.envReady || state.privateChannels.antigravity.phase === 'ready'
+    ? '后台守护中'
+    : '';
+
   return {
     ready: true as const,
-    state, setState, activeTab, copiedAgIp, copiedAgProxy,
-    dedicatedPortInput, setDedicatedPortInput, agDedicatedPortInput, setAgDedicatedPortInput,
+    state, setState, activeTab, settingsSubTab, setSettingsSubTab, openSettingsSection,
+    copiedAgIp, copiedAgProxy, dedicatedPortInput, setDedicatedPortInput, agDedicatedPortInput, setAgDedicatedPortInput,
     customCliInput, setCustomCliInput, customCliErr, setCustomCliErr,
     isRefreshingCli, isUpdatingCli, isActionBusy, isLaunchingClaude, isSwitchingNode,
     claudeFeedback: feedbacks.claude, agFeedback: feedbacks.ag, globalNotice: feedbacks.global, updateFeedback: feedbacks.update,
-    isLaunchingAg, isSwitchingAgNode, agSettingsOpen, setAgSettingsOpen, claudeSettingsOpen, setClaudeSettingsOpen,
+    isLaunchingAg, isSwitchingAgNode,
     pendingAgConfirm, setPendingAgConfirm, pendingClaudeConfirm, setPendingClaudeConfirm,
     updateModalOpen, setUpdateModalOpen, pendingUpdateConfirm, setPendingUpdateConfirm, isApplyingUpdate,
-    isAlreadyChinaDefaultLocale,
-    installTypeLabel: INSTALL_LABELS[claudeState.installType],
-    agInstallTypeLabel: AG_INSTALL_LABELS[antigravityState.installType],
-    clashHeaderBadgeText, claudeVerificationError, claudeFallbackDetectedCode,
+    isAlreadyChinaDefaultLocale, claudeVerificationError, claudeFallbackDetectedCode,
     isClaudeActiveForUpdate: claudeState.running || claudeState.authorizedSession,
     isUpdateBusy: isApplyingUpdate || updateState.status === 'checking' || updateState.status === 'downloading' || updateState.status === 'applying',
     hasNewUpdate: Boolean(updateState.hasUpdate && updateState.latestVersion),
-    claudeDotClass: claudeState.verificationFailure ? 'checking' : claudeState.running ? 'running' : claudeState.envReady ? 'ready' : claudeState.isProbingNode ? 'checking' : config.selectedClashNode ? 'locked' : 'Idle',
-    claudeActiveCount: (claudeState.desktopRunning ? 1 : 0) + claudeState.cliSessionCount,
-    dedicatedDotClass: (antigravityState.running && antigravityState.proxiedSession) || cliState.totalDedicatedActiveSessions > 0 ? 'running' : antigravityState.running ? 'external' : state.privateChannels.antigravity.phase === 'ready' ? 'ready' : 'Idle',
-    dedicatedActiveCount: (antigravityState.running && antigravityState.proxiedSession ? 1 : 0) + cliState.totalDedicatedActiveSessions,
-    titlebarDotClass: state.status === 'ok' ? 'status-ok' : state.status === 'mismatch' || state.status === 'error' ? 'status-mismatch' : '',
-    closeButtonTitle: config.closeToTray ? '隐藏到托盘（后台服务继续运行）' : '关闭主面板（后台服务继续运行）',
+    claudeSubtitle, claudeDotClass, agSubtitle, agDotClass, cliSubtitle, cliDotClass, statusSummaryText,
+    titlebarDotClass: state.status === 'ok' ? 'status-ok' : state.status === 'error' ? 'status-mismatch' : '',
+    closeButtonTitle: config.closeToTray ? '隐藏到托盘（后台服务继续运行）' : '关闭主窗口（后台服务继续运行）',
     notifyError, updateConfigSafe, handleCopyAgIp, handleCopyAgProxyUrl, handleRefreshCliState,
     executeSelectClaudeNode, handleSelectClaudeNode, executeSaveDedicatedPort, handleSaveDedicatedPort,
     executeToggleClaudeForceIpv4, handleToggleClaudeForceIpv4, handleSyncLocaleFromClaude,
@@ -370,5 +452,6 @@ export function useDashboardController() {
     executeLaunchAntigravity, handleLaunchAntigravity, executeTerminateAntigravity, handleTerminateAntigravity,
     handleToggleDedicatedCliCommand, handleAddCustomDedicatedCli, handleCheckForUpdates, handleDownloadUpdate,
     executeApplyUpdate, handleClickApplyUpdate, handleOpenReleasePage, closeUpdateModal, handleSwitchMainTab,
+    handleToggleSettingsFromTitlebar,
   };
 }

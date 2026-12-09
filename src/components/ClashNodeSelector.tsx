@@ -2,17 +2,18 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpDown, Check, ChevronDown, ChevronUp, Crosshair, Layers, Search, X } from 'lucide-react';
 import { buildNodeSearchText, getShortCountryNameZh, inferNodeCountryCode, matchesNodeSearchToken } from '../shared/countries';
 import { ClashProfileGroupOption, ClashProxyNodeOption, ClashRuntimeInfo } from '../shared/types';
+import { CountryFlag } from './CountryFlag';
 
 export interface ClashNodeSelectorProps {
   appLabel: string;
+  appMode?: 'claude' | 'other';
+  placeholder?: string;
   clashInfo: ClashRuntimeInfo;
   selectedNode: string | null;
   selectedProfileUid: string | null;
   selectedProfileName: string | null;
   boundProfileUid: string | null;
   boundProfileName: string | null;
-  dedicatedPort: number;
-  portListening: boolean;
   isSwitching: boolean;
   onSelectNode: (nodeName: string | null, profileUid: string | null) => void;
 }
@@ -20,7 +21,8 @@ export interface ClashNodeSelectorProps {
 interface EnrichedNodeOption { node: ClashProxyNodeOption; countryCode: string | null; searchText: string; originalIdx: number; }
 interface FilteredGroup extends Omit<ClashProfileGroupOption, 'nodes'> { nodes: EnrichedNodeOption[]; filteredNodes: EnrichedNodeOption[]; }
 
-const REGION_PRIO: Record<string, number> = { US: 1, JP: 2, SG: 3, HK: 4, TW: 5, KR: 6, GB: 7, DE: 8, NL: 9, FR: 10, CA: 11, AU: 12 };
+const REGION_PRIO: Record<string, number> = { US: 1, JP: 2, SG: 3, GB: 4, DE: 5, NL: 6, FR: 7, CA: 8, AU: 9, KR: 10, TW: 11, HK: 12 };
+const CLAUDE_UNSUPPORTED_REGIONS = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'IR', 'KP']);
 const delayClass = (d?: number): string => (!d || d <= 0 ? 'delay-none' : d < 180 ? 'delay-fast' : d < 420 ? 'delay-medium' : 'delay-slow');
 
 function cmpByDelay(a: EnrichedNodeOption, b: EnrichedNodeOption): number {
@@ -33,32 +35,33 @@ function cmpByDelay(a: EnrichedNodeOption, b: EnrichedNodeOption): number {
 
 const NodeRow = React.memo<{
   item: EnrichedNodeOption;
+  appMode: 'claude' | 'other';
   groupUid: string;
-  groupIsActive: boolean;
   flatIdx: number;
   isSelected: boolean;
   isHighlighted: boolean;
   sortByDelay: boolean;
   onChoose: (name: string, uid: string) => void;
-}>(({ item, groupUid, groupIsActive, flatIdx, isSelected, isHighlighted, sortByDelay, onChoose }) => {
+}>(({ item, appMode, groupUid, flatIdx, isSelected, isHighlighted, sortByDelay, onChoose }) => {
   const n = item.node, isDead = n.alive === false;
+  const claudeUnsupported = appMode === 'claude' && Boolean(item.countryCode && CLAUDE_UNSUPPORTED_REGIONS.has(item.countryCode));
   return (
     <div
       data-flat-idx={flatIdx}
-      className={`node-option-item ${isSelected ? 'selected' : ''} ${isHighlighted ? 'highlighted' : ''} ${isDead ? 'dead-node' : ''}`}
+      className={`node-option-item ${isSelected ? 'selected' : ''} ${isHighlighted ? 'highlighted' : ''} ${isDead || claudeUnsupported ? 'dead-node' : ''}`}
       onClick={() => onChoose(n.name, groupUid)}
     >
       <span className="node-check-col">{isSelected ? <Check size={13} /> : null}</span>
-      {item.countryCode && <span className="node-region-tag" title={`识别地区: ${getShortCountryNameZh(item.countryCode)} (${item.countryCode})`}>{item.countryCode}</span>}
+      {item.countryCode ? <CountryFlag code={item.countryCode} size="sm" /> : null}
       <span className="node-option-name ellipsis" title={n.name}>{n.name}</span>
       <div className="node-option-badges">
-        <span className="node-proto-pill">{n.type.toUpperCase()}</span>
+        {claudeUnsupported && <span className="node-warn-pill" title="Claude 官方通常不支持该地区，建议选择美国、日本、新加坡等线路">暂不支持</span>}
         {isDead ? (
-          <span className="node-delay-pill delay-timeout" title="最近一次 Clash 测速超时或不可用">超时</span>
+          <span className="node-delay-pill delay-timeout" title="最近一次测速超时">超时</span>
         ) : n.delay && n.delay > 0 ? (
-          <span className={`node-delay-pill ${delayClass(n.delay)}`}>{n.delay}ms</span>
+          <span className={`node-delay-pill ${delayClass(n.delay)}`}>{n.delay} ms</span>
         ) : sortByDelay ? (
-          <span className="node-delay-pill delay-untested" title={groupIsActive ? '该节点暂无 Clash 测速记录' : '未激活订阅组节点，绑定后将由专属通道自动测速'}>未测速</span>
+          <span className="node-delay-pill delay-untested">待测速</span>
         ) : null}
       </div>
     </div>
@@ -66,8 +69,8 @@ const NodeRow = React.memo<{
 });
 
 export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
-  appLabel, clashInfo, selectedNode, selectedProfileUid, selectedProfileName,
-  boundProfileUid, boundProfileName, dedicatedPort, portListening, isSwitching, onSelectNode,
+  appLabel, appMode = 'other', placeholder, clashInfo, selectedNode, selectedProfileUid, selectedProfileName,
+  boundProfileUid, boundProfileName, isSwitching, onSelectNode,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [profileFilter, setProfileFilter] = useState('__all__');
@@ -95,15 +98,10 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
     return availableNodes.find((n) => n.name === selectedNode && (!uid || n.profileUid === uid));
   }, [availableNodes, selectedNode, selectedProfileUid, boundProfileUid]);
 
+  const selectedCountryCode = useMemo(() => (selectedNode ? inferNodeCountryCode(selectedNode) : null), [selectedNode]);
   const effectiveProfileUid = selectedProfileUid || matchedNodeObj?.profileUid || boundProfileUid || null;
   const effectiveProfileName = selectedProfileName || matchedNodeObj?.profileName || boundProfileName || null;
-  const isSelectedProfileActive = useMemo(() => {
-    if (!effectiveProfileUid) return true;
-    const grp = profileGroups.find((g) => g.uid === effectiveProfileUid);
-    return grp ? grp.isActive : !clashInfo.activeProfileUid || effectiveProfileUid === clashInfo.activeProfileUid;
-  }, [effectiveProfileUid, profileGroups, clashInfo.activeProfileUid]);
 
-  // Gate heavy enrichment & search blob indexing strictly on isOpen!
   const enrichedGroups = useMemo(() => {
     if (!isOpen) return [];
     return profileGroups.map((g) => ({
@@ -135,7 +133,7 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
     }
     return Array.from(counts.entries())
       .map(([code, count]) => ({ code, label: getShortCountryNameZh(code), count }))
-      .sort((a, b) => b.count - a.count || (REGION_PRIO[a.code] ?? 99) - (REGION_PRIO[b.code] ?? 99) || a.code.localeCompare(b.code));
+      .sort((a, b) => (REGION_PRIO[a.code] ?? 99) - (REGION_PRIO[b.code] ?? 99) || b.count - a.count || a.code.localeCompare(b.code));
   }, [isOpen, queryFilteredGroups, activeFilterUid]);
 
   const activeRegionFilter = regionFilter === '__all__' || regionOptions.some((r) => r.code === regionFilter) ? regionFilter : '__all__';
@@ -210,8 +208,10 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
     setHighlightIndex(selIdx >= 0 && searchTokens.length === 0 ? selIdx : 0);
   }, [searchQuery, activeFilterUid, activeRegionFilter, sortByDelay]);
 
-  const handleChooseItem = useCallback((name: string, uid: string | null) => {
-    setIsOpen(false); setSearchQuery(''); onSelectNode(name, uid);
+  const handleChooseItem = useCallback((name: string | null, uid: string | null) => {
+    setIsOpen(false);
+    setSearchQuery('');
+    onSelectNode(name, uid);
   }, [onSelectNode]);
 
   const handleOpenPanel = () => {
@@ -240,8 +240,10 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Escape') { e.preventDefault(); setIsOpen(false); }
-    else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && flatItems.length > 0) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setIsOpen(false);
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && flatItems.length > 0) {
       e.preventDefault();
       const next = (highlightIndex + (e.key === 'ArrowDown' ? 1 : flatItems.length - 1)) % flatItems.length;
       setHighlightIndex(next);
@@ -261,28 +263,28 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
           <div className="node-combobox-trigger" onClick={handleOpenPanel} role="button" tabIndex={isDisabled ? -1 : 0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleOpenPanel(); } }}>
             {selectedNode ? (
               <div className="selected-node-summary">
-                {effectiveProfileName && (
-                  <span className={`selected-profile-pill ${isSelectedProfileActive ? 'active-prof' : 'cross-prof'}`} title={`归属订阅组: ${effectiveProfileName}`}>
-                    {isSelectedProfileActive ? '🟢' : '📦'} {effectiveProfileName}
+                {selectedCountryCode && <CountryFlag code={selectedCountryCode} size="sm" />}
+                <span className="selected-node-name ellipsis" title={selectedNode}>{selectedNode}</span>
+                {profileGroups.length > 1 && effectiveProfileName && (
+                  <span className="selected-profile-pill neutral-prof" title={`订阅：${effectiveProfileName}`}>
+                    {effectiveProfileName}
                   </span>
                 )}
-                <span className="selected-node-name ellipsis" title={selectedNode}>{selectedNode}</span>
-                {matchedNodeObj ? <span className="node-proto-pill">{matchedNodeObj.type.toUpperCase()}</span> : <span className="node-proto-pill cached">已缓存定义</span>}
                 {matchedNodeObj?.alive === false ? (
-                  <span className="node-delay-pill delay-timeout" title="最近一次 Clash 测速超时或不可用">超时</span>
+                  <span className="node-delay-pill delay-timeout">超时</span>
                 ) : matchedNodeObj?.delay && matchedNodeObj.delay > 0 ? (
-                  <span className={`node-delay-pill ${delayClass(matchedNodeObj.delay)}`}>{matchedNodeObj.delay}ms</span>
+                  <span className={`node-delay-pill ${delayClass(matchedNodeObj.delay)}`}>{matchedNodeObj.delay} ms</span>
                 ) : null}
               </div>
             ) : (
               <div className="unselected-node-placeholder">
                 <Search size={14} className="placeholder-search-icon" />
-                <span>{totalNodeCount > 0 ? '搜索或选择代理节点...' : '未读取到本地订阅节点'}</span>
+                <span>{totalNodeCount > 0 ? (placeholder || '选择一条海外线路...') : '暂未读取到 Clash Verge 订阅线路'}</span>
               </div>
             )}
             <div className="node-combobox-actions">
               {selectedNode && (
-                <button type="button" className="btn-inline-clear-node" disabled={isSwitching} onClick={(e) => { e.stopPropagation(); handleChooseItem(null as unknown as string, null); }} title={`取消 ${appLabel} 专属节点绑定`}>
+                <button type="button" className="btn-inline-clear-node" disabled={isSwitching} onClick={(e) => { e.stopPropagation(); handleChooseItem(null, null); }} title={`取消绑定 ${appLabel} 线路`}>
                   <X size={13} />
                 </button>
               )}
@@ -292,13 +294,13 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
         ) : (
           <div className="node-combobox-search-header">
             <Search size={14} className="active-search-icon" />
-            <input ref={searchInputRef} type="text" className="combobox-live-input" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={handleKeyDown} placeholder="搜索国家、缩写或协议，如 美国 vless / jp 01..." />
+            <input ref={searchInputRef} type="text" className="combobox-live-input" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={handleKeyDown} placeholder="搜索国家或线路名称，例如 美国 / 日本 / 01..." />
             {searchQuery && <button type="button" className="btn-clear-query" onClick={() => { setSearchQuery(''); searchInputRef.current?.focus(); }} title="清空搜索词"><X size={13} /></button>}
             <div className="search-header-tools">
-              <button type="button" className={`btn-header-tool ${sortByDelay ? 'active' : ''}`} onClick={() => { setSortByDelay((v) => !v); searchInputRef.current?.focus(); }} title={sortByDelay ? '当前已按延迟从低到高排序（点击恢复订阅默认顺序）' : '按测速延迟从低到高排序（优先排布低延迟可用节点）'}>
-                <ArrowUpDown size={12} /><span>延迟排序</span>
+              <button type="button" className={`btn-header-tool ${sortByDelay ? 'active' : ''}`} onClick={() => { setSortByDelay((v) => !v); searchInputRef.current?.focus(); }} title="优先排布延迟更低的可用线路">
+                <ArrowUpDown size={12} /><span>延迟从低到高</span>
               </button>
-              {selectedNode && <button type="button" className="btn-header-tool" onClick={handleLocateSelected} title={`快速定位到当前已选节点: ${selectedNode}`}><Crosshair size={12} /><span>定位已选</span></button>}
+              {selectedNode && <button type="button" className="btn-header-tool" onClick={handleLocateSelected} title={`定位到当前线路: ${selectedNode}`}><Crosshair size={12} /><span>当前已选</span></button>}
             </div>
             <button type="button" className="btn-collapse-dropdown" onClick={() => setIsOpen(false)} title="收起列表 (Esc)"><ChevronUp size={15} /></button>
           </div>
@@ -332,9 +334,7 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
                       type="button" key={g.uid}
                       className={`profile-filter-pill ${activeFilterUid === g.uid ? 'active' : ''} ${isFiltering && cnt === 0 ? 'zero-match' : ''} ${bound ? 'bound-group' : ''}`}
                       onClick={(e) => { setProfileFilter(g.uid); e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' }); searchInputRef.current?.focus(); }}
-                      title={`${g.isActive ? 'Clash 当前激活订阅' : '独立订阅组'}: ${g.name}${bound ? '（含当前已选节点）' : ''}`}
                     >
-                      <span className="prof-dot">{g.isActive ? '🟢' : '📦'}</span>
                       <span className="ellipsis">{g.name}</span>
                       <span className="prof-count">{isFiltering ? `${cnt}/${g.nodeCount}` : g.nodeCount}</span>
                     </button>
@@ -353,9 +353,9 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
                     type="button" key={reg.code}
                     className={`region-filter-pill ${activeRegionFilter === reg.code ? 'active' : ''}`}
                     onClick={(e) => { setRegionFilter(activeRegionFilter === reg.code ? '__all__' : reg.code); e.currentTarget.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' }); searchInputRef.current?.focus(); }}
-                    title={`仅筛选 ${reg.label} (${reg.code}) 节点 · 共 ${reg.count} 个`}
                   >
-                    <span className="region-pill-code">{reg.code}</span><span>{reg.label}</span><span className="region-pill-count">{reg.count}</span>
+                    <span>{reg.label}</span>
+                    <span className="region-pill-count">{reg.count}</span>
                   </button>
                 ))}
               </div>
@@ -364,27 +364,28 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
             <div className="node-dropdown-list" ref={listContainerRef}>
               {visibleGroups.length === 0 ? (
                 <div className="node-dropdown-empty">
-                  <span>未找到匹配{searchQuery ? <> “<strong>{searchQuery}</strong>”</> : null}{activeRegionFilter !== '__all__' ? <> [<strong>{getShortCountryNameZh(activeRegionFilter)}</strong>]</> : null} 的节点</span>
+                  <span>未找到匹配{searchQuery ? <> “<strong>{searchQuery}</strong>”</> : null}{activeRegionFilter !== '__all__' ? <>（<strong>{getShortCountryNameZh(activeRegionFilter)}</strong>）</> : null}的线路</span>
                   <div className="empty-filter-actions">
-                    {activeRegionFilter !== '__all__' && <button type="button" className="btn-reset-filter" onClick={() => setRegionFilter('__all__')}>清除地区筛选</button>}
-                    {activeFilterUid !== '__all__' && <button type="button" className="btn-reset-filter" onClick={() => setProfileFilter('__all__')}>在全部订阅组中搜索 ({totalMatchedCount})</button>}
+                    {activeRegionFilter !== '__all__' && <button type="button" className="btn-reset-filter" onClick={() => setRegionFilter('__all__')}>查看全部地区</button>}
+                    {activeFilterUid !== '__all__' && <button type="button" className="btn-reset-filter" onClick={() => setProfileFilter('__all__')}>在全部订阅中搜索 ({totalMatchedCount})</button>}
                   </div>
                 </div>
               ) : (
                 visibleGroups.map((group) => (
                   <div key={group.uid} className="node-group-section">
-                    <div className="node-group-header">
-                      <span className="group-status-tag">{group.isActive ? '🟢 Clash当前激活' : '📦 独立订阅组'}</span>
-                      <span className="group-title-name ellipsis">{group.name}</span>
-                      <span className="group-node-count">{group.filteredNodes.length}{group.filteredNodes.length !== group.nodeCount ? ` / ${group.nodeCount}` : ''} 个节点</span>
-                    </div>
+                    {profileGroups.length > 1 && (
+                      <div className="node-group-header">
+                        <span className="group-title-name ellipsis">{group.name}</span>
+                        <span className="group-node-count">{group.filteredNodes.length} 条线路</span>
+                      </div>
+                    )}
                     {group.filteredNodes.map((item) => {
                       const flatIdx = ++runningFlatIdx;
                       const isSel = selectedNode === item.node.name && (!effectiveProfileUid || effectiveProfileUid === group.uid);
                       return (
                         <NodeRow
                           key={`${group.uid}:::${item.node.name}`}
-                          item={item} groupUid={group.uid} groupIsActive={group.isActive}
+                          item={item} appMode={appMode} groupUid={group.uid}
                           flatIdx={flatIdx} isSelected={isSel} isHighlighted={flatIdx === highlightIndex}
                           sortByDelay={sortByDelay} onChoose={handleChooseItem}
                         />
@@ -397,16 +398,6 @@ export const ClashNodeSelector: React.FC<ClashNodeSelectorProps> = React.memo(({
           </div>
         )}
       </div>
-
-      {selectedNode && (
-        <div className="dedicated-port-status">
-          <span className={`port-dot ${portListening ? 'listening' : 'not-listening'}`} />
-          <span>专属端口：<code>127.0.0.1:{dedicatedPort}</code></span>
-          <span className="port-bind-tag" title={effectiveProfileName ? `${effectiveProfileName} / ${selectedNode}` : selectedNode}>
-            {isSwitching ? '正在绑定节点...' : portListening ? `已锁定 [${effectiveProfileName ? `${effectiveProfileName} / ` : ''}${selectedNode}]` : '端口未就绪'}
-          </span>
-        </div>
-      )}
     </div>
   );
 });

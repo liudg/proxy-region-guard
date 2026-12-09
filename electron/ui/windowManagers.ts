@@ -103,7 +103,7 @@ export class MainWindowManager {
     let suppressFirstShowAutoCheck = skipInitialAutoCheck;
 
     const win = new BrowserWindow({
-      width: 530, height: 760, minWidth: 480, minHeight: 650, center: true, frame: false, transparent: false,
+      width: 720, height: 540, minWidth: 640, minHeight: 480, center: true, frame: false, transparent: false,
       backgroundColor: '#0B1120', show: false, icon: createWindowAppIcon(this.deps.getSnapshot()?.status ?? 'unset'), title: '代理地区卫士',
       webPreferences: { preload: getPreloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
     });
@@ -184,18 +184,11 @@ function estimateTextLines(text: string | undefined | null, cjkPerLine: number):
 }
 
 function computeAlertWindowHeight(payload: AlertPayload): number {
-  if (payload.source === 'system') return Math.min(420, 170 + estimateTextLines(payload.errorDetail, 24) * 22);
-  const hasKilled = Boolean(payload.killedProcesses?.length), hasErr = Boolean(payload.killError);
-  const hasIp = Boolean(payload.actualIp || (payload.alertType === 'ip-change' && payload.expectedIp));
-  const isCompact = payload.alertType === 'disconnect' || payload.alertType === 'unauthorized-launch' || payload.alertType === 'verification-unavailable';
-  const height = (isCompact ? 228 : 254) + (hasIp ? 22 : 0) + (hasKilled ? 38 : 0) + (hasErr ? 34 : 0);
-  const ipMetaText = payload.alertType === 'ip-change' ? `IP 漂移：${payload.expectedIp || '未知'} → ${payload.actualIp || '未知'}` : payload.actualIp ? `当前出口 IP：${payload.actualIp}` : '';
-  const extraLines =
-    (ipMetaText ? Math.max(0, estimateTextLines(ipMetaText, 27) - 1) : 0) +
-    Math.max(0, estimateTextLines(`${payload.activeNode ? `[${payload.activeNode}] · ` : ''}${payload.triggerReason || ''}`, 24) - 1) +
-    (hasKilled ? Math.max(0, estimateTextLines(`已强杀进程树：${payload.killedProcesses!.join(', ')}`, 25) - 1) : 0) +
-    (hasErr ? Math.max(0, estimateTextLines(payload.killError, 27) - 1) : 0);
-  return Math.min(420, height + extraLines * 17);
+  const hasKillErr = Boolean(payload.killError);
+  const baseHeight = payload.alertType === 'recovered' ? 196 : 224;
+  const killErrHeight = hasKillErr ? 46 + Math.max(0, estimateTextLines(payload.killError, 26) - 1) * 16 : 0;
+  const detailLines = payload.source === 'system' ? Math.max(0, estimateTextLines(payload.errorDetail, 25) - 2) : 0;
+  return Math.min(360, baseHeight + killErrHeight + detailLines * 17);
 }
 
 export class AlertWindowManager {

@@ -1,6 +1,7 @@
 import { app, dialog, Menu, nativeImage, NativeImage, Tray } from 'electron';
 import { AppStateSnapshot, GuardStatus } from '../../src/shared/types';
 import { isValidIsoCountryCode } from '../../src/shared/countries';
+import { DEFAULT_CHINA_REGION_CODE, DEFAULT_CHINA_TIMEZONE_ID, isWindowsLocaleReadable } from '../../src/shared/timezones';
 import { GuardCoordinator } from '../guard';
 import { applyAutoLaunchSetting, ConfigStore, isLaunchedFromAutoStart, shouldStartSilentlyInTray } from '../system';
 import { UpdaterService } from '../updater';
@@ -18,11 +19,11 @@ const STATUS_PALETTE: Record<GuardStatus, { outer: RgbaColor; inner: RgbaColor }
 };
 
 const STATUS_LABEL_MAP: Record<AppStateSnapshot['status'], string> = {
-  ok: '🟢 专属通道与守护正常',
-  mismatch: '🔴 Claude 地区或时区待对齐',
-  error: '🔴 专属代理通道连接异常',
-  unset: '🔵 待选择专属代理节点',
-  checking: '⏳ 正在校验专属通道...',
+  ok: '🟢 保护环境正常',
+  mismatch: '🟡 待对齐电脑时区或线路',
+  error: '🔴 线路连接异常',
+  unset: '🔵 待选择海外线路',
+  checking: '⏳ 正在检测线路...',
 };
 
 const iconCache = new Map<string, NativeImage>();
@@ -110,14 +111,14 @@ export class TrayController {
   private lastTrayMenuSignature = '';
   private lastAppliedStatus: GuardStatus | null = null;
   private lastAppliedTooltip = '';
-  private latestTrayTooltip = '代理地区卫士 · 正在初始化...';
+  private latestTrayTooltip = '代理地区卫士 · 正在启动...';
 
   constructor(private readonly deps: TrayControllerDeps) {}
 
   public setup(): void {
     this.tray = new Tray(createStatusTrayIcon('checking'));
     this.lastAppliedStatus = 'checking';
-    this.latestTrayTooltip = '代理地区卫士 · 正在初始化...';
+    this.latestTrayTooltip = '代理地区卫士 · 正在启动...';
     this.lastAppliedTooltip = this.latestTrayTooltip;
     this.tray.setToolTip(this.latestTrayTooltip);
     this.tray.on('click', () => (this.deps.mainWindows.isFocusedVisible() ? this.deps.mainWindows.hideToTray() : this.deps.mainWindows.showMainWindow()));
@@ -140,11 +141,11 @@ export class TrayController {
           this.tray.setToolTip(this.latestTrayTooltip);
         }
       },
-      onHealed: () => this.deps.coordinator.recordExternalLog('info', '检测到系统托盘延迟就绪或资源管理器重启，已自动恢复任务栏托盘图标'),
+      onHealed: () => this.deps.coordinator.recordExternalLog('info', '系统资源管理器重启后已自动恢复托盘图标'),
       onStartupRetriesExhausted: (lastRes) => {
         if (this.deps.isQuitting() || !shouldStartSilentlyInTray(process.argv) || !lastRes.probeOk || lastRes.iconAlive || !lastRes.desktopInteractive) return;
         if (!this.deps.mainWindows.getWindow()) {
-          this.deps.coordinator.recordExternalLog('warn', '系统托盘长时间未就绪，已自动打开主控制面板以防后台不可达');
+          this.deps.coordinator.recordExternalLog('warn', '系统托盘未就绪，已自动打开主窗口');
           this.deps.mainWindows.showMainWindow();
         }
       },
@@ -165,116 +166,118 @@ export class TrayController {
       this.deps.mainWindows.updateIcon(state.status);
     }
 
-    const profilePrefix = state.config.selectedClashProfileName || state.privateChannels.claude.profileName;
-    const effectiveClaudeIp = state.claudeState.lockedSessionIp || state.claudeState.nodeProbe?.claudeTraceIp || state.claudeState.nodeProbe?.ip;
-    const claudeProbeSuffix = state.claudeState.nodeProbe
-      ? ` (${state.claudeState.nodeProbe.countryCode} · ${state.claudeState.lockedSessionIp ? `🔒${effectiveClaudeIp}` : effectiveClaudeIp})`
-      : state.claudeState.lockedSessionIp ? ` (🔒${state.claudeState.lockedSessionIp})` : '';
-    const claudeNodeText = state.config.selectedClashNode
-      ? `Claude节点: ${profilePrefix ? `${profilePrefix} / ` : ''}${state.config.selectedClashNode}${claudeProbeSuffix}`
-      : 'Claude节点: 未选择';
+    const isChinaDefault =
+      isWindowsLocaleReadable(state.winLocale) &&
+      state.winLocale.regionCode.toUpperCase() === DEFAULT_CHINA_REGION_CODE &&
+      state.winLocale.timeZoneId.toLowerCase() === DEFAULT_CHINA_TIMEZONE_ID.toLowerCase();
 
-    const agProfilePrefix = state.config.antigravityClashProfileName || state.privateChannels.antigravity.profileName;
-    const agNodeText = state.config.antigravityClashNode
-      ? `专属代理: ${agProfilePrefix ? `${agProfilePrefix} / ` : ''}${state.config.antigravityClashNode}`
-      : '专属代理: 未选择';
-
-    const claudeSessionParts: string[] = [];
-    if (state.claudeState.desktopRunning) claudeSessionParts.push('桌面端');
-    if (state.claudeState.cliSessionCount > 0) claudeSessionParts.push(`CLI ×${state.claudeState.cliSessionCount}`);
     const claudeText = state.claudeState.running
-      ? `Claude: 🟢 受控运行中 (${claudeSessionParts.join(' + ') || `${state.claudeState.processCount} 项`})`
-      : state.claudeState.envReady ? 'Claude: 🟢 三重校验通过' : state.config.selectedClashNode ? 'Claude: 🔒 待通过校验' : 'Claude: 待选择节点';
+      ? `Claude：保护运行中（${state.claudeState.proxyCountryName || '海外'}）`
+      : state.claudeState.envReady
+      ? `Claude：${state.claudeState.proxyCountryName || '海外'}环境已就绪`
+      : state.config.selectedClashNode
+      ? 'Claude：待完成时区对齐或检查'
+      : 'Claude：未设置线路';
 
-    const agActiveParts: string[] = [];
-    if (state.antigravityState.running) agActiveParts.push(state.antigravityState.proxiedSession ? 'Antigravity' : 'Antigravity(外启)');
-    if (state.cliState.totalDedicatedActiveSessions > 0) agActiveParts.push(`CLI ×${state.cliState.totalDedicatedActiveSessions}`);
-    const agText = agActiveParts.length > 0 ? `专属通道运行: ${agActiveParts.join(' + ')}` : state.privateChannels.antigravity.phase === 'ready' ? '专属通道: 🟢 已就绪' : '专属通道: 待配置';
+    const otherText = state.antigravityState.running && state.antigravityState.proxiedSession
+      ? 'Antigravity：固定线路运行中'
+      : state.privateChannels.antigravity.phase === 'ready'
+      ? `固定线路：${state.config.antigravityClashNode}`
+      : '固定线路：未设置';
+
+    const tzText = isChinaDefault ? '电脑时区：北京时间' : `电脑时区：${state.winLocale.regionName || '海外'}时间`;
 
     const updateTooltipText = state.updateState.hasUpdate && state.updateState.latestVersion
-      ? state.updateState.status === 'downloaded' ? `✨ 新版 v${state.updateState.latestVersion} 已就绪 (可重启更新)` : `⬇️ 发现新版本 v${state.updateState.latestVersion}`
+      ? state.updateState.status === 'downloaded' ? `✨ 新版本 v${state.updateState.latestVersion} 可安装` : `⬇️ 发现新版本 v${state.updateState.latestVersion}`
       : '';
 
     const tooltip = [
-      `代理地区卫士 · ${STATUS_LABEL_MAP[state.status]}`, updateTooltipText, claudeNodeText, claudeText,
-      agNodeText, agText, `系统区域: ${state.winLocale.regionName} (${state.winLocale.regionCode})`,
+      `代理地区卫士 · ${STATUS_LABEL_MAP[state.status]}`,
+      updateTooltipText,
+      claudeText,
+      otherText,
+      tzText,
     ].filter(Boolean).join('\n');
 
     this.latestTrayTooltip = tooltip;
     if (this.lastAppliedTooltip !== tooltip) { this.lastAppliedTooltip = tooltip; this.tray.setToolTip(tooltip); }
 
     const claudeValid = Boolean(state.claudeState.proxyCountryCode && isValidIsoCountryCode(state.claudeState.proxyCountryCode));
+    const needsTzAlign = Boolean(claudeValid && (!state.claudeState.winRegionMatched || !state.claudeState.winTimeZoneMatched));
     const syncTargetName = claudeValid ? state.claudeState.proxyCountryName || '' : '';
     const claudeActiveForUpdate = state.claudeState.running || state.claudeState.authorizedSession;
     const dlProgressBucket = state.updateState.status === 'downloading' ? String(Math.floor((state.updateState.progressPercent ?? 0) / 10)) : '';
 
     const menuSig = [
-      state.status, claudeNodeText, agNodeText, state.winLocale.regionName, claudeText, agText,
-      state.claudeState.canLaunch ? '1' : '0', state.claudeState.running ? '1' : '0', String(state.claudeState.cliSessionCount),
-      claudeActiveForUpdate ? '1' : '0', state.antigravityState.canLaunch ? '1' : '0', state.antigravityState.running ? '1' : '0',
-      state.antigravityState.proxiedSession ? '1' : '0', String(state.cliState.totalDedicatedActiveSessions),
-      syncTargetName, state.isSyncingLocale ? '1' : '0', state.config.autoLaunch ? '1' : '0',
-      state.updateState.status, state.updateState.hasUpdate ? '1' : '0', state.updateState.latestVersion || '', dlProgressBucket,
+      state.status, claudeText, otherText, tzText, isChinaDefault ? '1' : '0', needsTzAlign ? '1' : '0',
+      state.claudeState.canLaunch ? '1' : '0', state.claudeState.desktopRunning ? '1' : '0', state.claudeState.running ? '1' : '0',
+      String(state.claudeState.cliSessionCount), claudeActiveForUpdate ? '1' : '0',
+      state.antigravityState.canLaunch ? '1' : '0', state.antigravityState.running ? '1' : '0',
+      state.antigravityState.proxiedSession ? '1' : '0', syncTargetName, state.isSyncingLocale ? '1' : '0',
+      state.config.autoLaunch ? '1' : '0', state.updateState.status, state.updateState.hasUpdate ? '1' : '0',
+      state.updateState.latestVersion || '', dlProgressBucket,
     ].join('|');
     if (menuSig === this.lastTrayMenuSignature) return;
     this.lastTrayMenuSignature = menuSig;
 
     const { coordinator, configStore, updaterService, mainWindows } = this.deps, upd = state.updateState;
     const updateMenuLabel =
-      upd.status === 'applying' ? '🚀 正在重启并应用更新...'
-      : upd.status === 'downloading' ? `⏳ 正在下载新版本${upd.latestVersion ? ` v${upd.latestVersion}` : ''} (${upd.progressPercent ?? 0}%)`
-      : upd.status === 'checking' ? '🔄 正在检查版本更新...'
-      : upd.status === 'downloaded' && upd.latestVersion ? (claudeActiveForUpdate ? `✨ 新版本 v${upd.latestVersion} 已就绪 (点击确认更新)` : `✨ 立即重启更新至 v${upd.latestVersion}`)
-      : upd.hasUpdate && upd.latestVersion ? `⬇️ 发现新版本 v${upd.latestVersion} (点击查看)`
-      : `检查版本更新 (v${upd.currentVersion})`;
+      upd.status === 'applying' ? '🚀 正在重启更新...'
+      : upd.status === 'downloading' ? `⏳ 正在下载更新${upd.latestVersion ? ` v${upd.latestVersion}` : ''} (${upd.progressPercent ?? 0}%)`
+      : upd.status === 'checking' ? '🔄 正在检查更新...'
+      : upd.status === 'downloaded' && upd.latestVersion ? (claudeActiveForUpdate ? `✨ 新版本 v${upd.latestVersion} 可安装（点击确认）` : `✨ 立即重启更新至 v${upd.latestVersion}`)
+      : upd.hasUpdate && upd.latestVersion ? `⬇️ 发现新版本 v${upd.latestVersion}`
+      : `检查软件更新 (v${upd.currentVersion})`;
 
     this.tray.setContextMenu(Menu.buildFromTemplate([
-      { label: STATUS_LABEL_MAP[state.status], enabled: false },
-      { label: claudeNodeText, enabled: false },
-      { label: agNodeText, enabled: false },
-      { label: `系统区域: ${state.winLocale.regionName} (${state.winLocale.regionCode})`, enabled: false },
+      { label: `代理地区卫士 · ${STATUS_LABEL_MAP[state.status]}`, enabled: false },
+      { label: tzText, enabled: false },
       { type: 'separator' },
       {
-        label: state.claudeState.desktopRunning ? '🟢 Claude Desktop 运行中 (点击重新唤起)' : state.claudeState.canLaunch ? '🤖 安全启动 Claude Desktop' : `🔒 启动 Claude Desktop (${state.claudeState.launchBlockReason || '条件未满足'})`,
+        label: state.claudeState.desktopRunning
+          ? '🟢 Claude 桌面版运行中（点击唤起）'
+          : state.claudeState.canLaunch
+          ? `启动 Claude 桌面版（${state.claudeState.proxyCountryName || '已就绪'}）`
+          : '启动 Claude 桌面版（请先在主窗口完成设置）',
         enabled: state.claudeState.canLaunch,
         click: () => void coordinator.launchClaudeFromGuard(),
       },
       ...(state.claudeState.running ? [{
-        label: state.claudeState.cliSessionCount > 0 ? `🛑 立即终止全部 Claude 会话 (含 CLI ×${state.claudeState.cliSessionCount})` : '🛑 立即终止 Claude 进程',
+        label: '停止全部 Claude 会话',
         click: () => void coordinator.terminateClaudeManually(),
       }] : []),
       { type: 'separator' },
       {
         label: state.antigravityState.running
-          ? (state.antigravityState.proxiedSession ? '🟢 Antigravity 代理运行中 (点击重启)' : '🔄 重启 Antigravity 以注入专属代理')
-          : (state.antigravityState.canLaunch ? `🚀 启动 Antigravity (${state.config.antigravityClashNode})` : `🚀 启动 Antigravity (${state.antigravityState.launchHint || '待配置节点'})`),
+          ? (state.antigravityState.proxiedSession ? '🟢 Antigravity 运行中（点击重启）' : '重启 Antigravity 以启用固定线路')
+          : (state.antigravityState.canLaunch ? `启动 Antigravity（${state.config.antigravityClashNode}）` : '启动 Antigravity（请先选择固定线路）'),
         enabled: state.antigravityState.canLaunch,
         click: () => {
           if (state.antigravityState.running) {
             void dialog.showMessageBox({
               type: 'question', buttons: ['确认重启', '取消'], defaultId: 0, cancelId: 1, title: '确认重启 Antigravity',
-              message: 'Antigravity 当前正在运行，重启将先关闭现有实例后重新注入专属代理启动，是否继续？',
+              message: '重启将先关闭当前 Antigravity 窗口并以固定线路重新打开，请确认已保存未保存的内容。',
             }).then((res) => { if (res.response === 0) void coordinator.launchAntigravityFromGuard(); });
             return;
           }
           void coordinator.launchAntigravityFromGuard();
         },
       },
-      ...(state.antigravityState.running ? [{ label: '🛑 关闭 Antigravity 进程', click: () => void coordinator.terminateAntigravityManually() }] : []),
+      ...(state.antigravityState.running ? [{ label: '关闭 Antigravity', click: () => void coordinator.terminateAntigravityManually() }] : []),
       { type: 'separator' },
-      {
-        label: syncTargetName ? `一键同步系统时区至 Claude 节点 (${syncTargetName})` : '一键同步系统时区至 Claude 节点',
-        enabled: claudeValid && !state.isSyncingLocale,
-        click: () => void coordinator.syncSystemLocaleToClaude(),
-      },
-      {
-        label: '还原默认中国时区与区域',
+      ...(needsTzAlign ? [{
+        label: `一键对齐电脑时区至${syncTargetName}`,
         enabled: !state.isSyncingLocale,
+        click: () => void coordinator.syncSystemLocaleToClaude(),
+      }] : []),
+      {
+        label: state.claudeState.running ? '停止 Claude 并切回北京时间' : '切回北京时间',
+        enabled: !isChinaDefault && !state.isSyncingLocale,
         click: () => {
           if (state.claudeState.running || state.claudeState.authorizedSession) {
             void dialog.showMessageBox({
-              type: 'warning', buttons: ['关闭 Claude 并还原中国时区', '取消'], defaultId: 0, cancelId: 1, title: '确认还原默认中国时区',
-              message: '当前存在运行中的 Claude 桌面或终端会话。还原中国时区前将先关闭全部 Claude 会话以防地区暴露，是否继续？',
+              type: 'warning', buttons: ['关闭 Claude 并切回北京时间', '取消'], defaultId: 0, cancelId: 1, title: '切回北京时间',
+              message: '切回北京时间前，将先安全关闭正在运行的 Claude，防止账号暴露真实时区，确认继续？',
             }).then((res) => { if (res.response === 0) void coordinator.restoreDefaultChinaLocale(); });
             return;
           }
@@ -306,9 +309,9 @@ export class TrayController {
           void updaterService.checkForUpdates({ silent: false });
         },
       },
-      { label: '打开主控制面板', click: () => mainWindows.showMainWindow() },
+      { label: '打开主窗口', click: () => mainWindows.showMainWindow() },
       { type: 'separator' },
-      { label: '退出代理地区卫士', click: () => app.quit() },
+      { label: '退出卫士', click: () => app.quit() },
     ]));
   }
 }
