@@ -1,4 +1,4 @@
-import { app } from 'electron';
+import { app, shell } from 'electron';
 import assert from 'node:assert/strict';
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -140,18 +140,10 @@ async function verifyBrandShellMigrationAndDelivery(): Promise<void> {
   const oldExe = path.join(appDir, LEGACY_APP_EXE_NAME), newExe = path.join(appDir, CURRENT_APP_EXE_NAME), otherExe = path.join(otherDir, 'other.exe');
   fs.writeFileSync(oldExe, 'legacy-exe'); fs.writeFileSync(newExe, 'new-exe'); fs.writeFileSync(otherExe, 'other-exe');
 
-  const psEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
-  const createLnkScript = Buffer.from([
-    '$shell = New-Object -ComObject WScript.Shell',
-    '$s1 = $shell.CreateShortcut($env:LNK1); $s1.TargetPath = $env:OLD_EXE; $s1.WorkingDirectory = $env:APP_DIR; $s1.IconLocation = "$env:OLD_EXE,0"; $s1.Save()',
-    '$s2 = $shell.CreateShortcut($env:LNK2); $s2.TargetPath = $env:OLD_EXE; $s2.WorkingDirectory = $env:APP_DIR; $s2.Save()',
-    '$s3 = $shell.CreateShortcut($env:LNK3); $s3.TargetPath = $env:OTHER_EXE; $s3.WorkingDirectory = $env:OTHER_DIR; $s3.Save()',
-  ].join('\r\n'), 'utf16le').toString('base64');
   const lnk1 = path.join(desktopDir, '代理地区卫士.lnk'), lnk2 = path.join(startDir, '代理地区卫士 - 快捷方式.lnk'), lnk3 = path.join(desktopDir, '其他应用.lnk');
-  execFileSync(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', createLnkScript], {
-    windowsHide: true, timeout: 15000,
-    env: { ...psEnv, LNK1: lnk1, LNK2: lnk2, LNK3: lnk3, OLD_EXE: oldExe, APP_DIR: appDir, OTHER_EXE: otherExe, OTHER_DIR: otherDir },
-  });
+  assert.equal(shell.writeShortcutLink(lnk1, 'create', { target: oldExe, cwd: appDir, icon: oldExe, iconIndex: 0 }), true);
+  assert.equal(shell.writeShortcutLink(lnk2, 'create', { target: oldExe, cwd: appDir }), true);
+  assert.equal(shell.writeShortcutLink(lnk3, 'create', { target: otherExe, cwd: otherDir }), true);
 
   const res = await migrateLegacyInstallShortcutsAndExe({ appDir, currentExePath: newExe, shortcutDirs: [desktopDir, startDir], notifyShell: false });
   assert.equal(res.removedLegacyExe, true);
@@ -165,20 +157,15 @@ async function verifyBrandShellMigrationAndDelivery(): Promise<void> {
   assert.equal(fs.existsSync(newLnk2), true);
   assert.equal(fs.existsSync(lnk3), true);
 
-  const inspectScript = Buffer.from([
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    '$shell = New-Object -ComObject WScript.Shell',
-    '$a = $shell.CreateShortcut($env:NEW1); $b = $shell.CreateShortcut($env:NEW2); $c = $shell.CreateShortcut($env:OTHER)',
-    '@{ a = @{ target = $a.TargetPath; icon = $a.IconLocation; desc = $a.Description }; b = @{ target = $b.TargetPath; icon = $b.IconLocation }; c = @{ target = $c.TargetPath } } | ConvertTo-Json -Compress',
-  ].join('\r\n'), 'utf16le').toString('base64');
-  const inspected = JSON.parse(execFileSync(resolveWindowsPowerShellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', inspectScript], {
-    encoding: 'utf8', windowsHide: true, timeout: 15000, env: { ...psEnv, NEW1: newLnk1, NEW2: newLnk2, OTHER: lnk3 },
-  }).trim()) as { a: { target: string; icon: string; desc: string }; b: { target: string; icon: string }; c: { target: string } };
-  assert.equal(inspected.a.target.toLowerCase(), newExe.toLowerCase());
-  assert.equal(inspected.a.icon.toLowerCase(), `${newExe},0`.toLowerCase());
-  assert.equal(inspected.a.desc, 'AI 专线');
-  assert.equal(inspected.b.target.toLowerCase(), newExe.toLowerCase());
-  assert.equal(inspected.c.target.toLowerCase(), otherExe.toLowerCase());
+  const inspectedA = shell.readShortcutLink(newLnk1);
+  const inspectedB = shell.readShortcutLink(newLnk2);
+  const inspectedC = shell.readShortcutLink(lnk3);
+  assert.equal(inspectedA.target.toLowerCase(), newExe.toLowerCase());
+  assert.equal(inspectedA.icon?.toLowerCase(), newExe.toLowerCase());
+  assert.equal(inspectedA.iconIndex, 0);
+  assert.equal(inspectedA.description, 'AI 专线');
+  assert.equal(inspectedB.target.toLowerCase(), newExe.toLowerCase());
+  assert.equal(inspectedC.target.toLowerCase(), otherExe.toLowerCase());
   console.log('通过：minNativeShellVersion 强制旧壳走 full-zip，且真实 Windows 快捷方式重命名与旧 exe 清理准确无误');
 }
 
@@ -248,6 +235,7 @@ async function runFullZipBrandRenameCase(fixture: string, shellDirectory: string
 }
 
 async function run(): Promise<void> {
+  await app.whenReady();
   await verifyBrandShellMigrationAndDelivery();
   const readyFile = path.join(root, 'atomic-ready.ok'), readyArgs = [`--update-ready-file=${readyFile}`];
   writeUpdateReadyFile(readyArgs);

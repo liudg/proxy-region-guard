@@ -1,3 +1,4 @@
+import { app, shell } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +14,8 @@ export const CURRENT_APP_EXE_NAME = 'AI 专线.exe';
 export const MIGRATED_FROM_LEGACY_ARG = '--migrated-from-legacy-exe';
 export const SKIP_LEGACY_HANDOFF_ARG = '--skip-legacy-exe-handoff';
 
+const LEGACY_SHORTCUT_BASE_PATTERN = /^代理地区卫士(?:\s*-\s*(?:快捷方式|Shortcut))?$/i;
+
 export interface LegacyBrandMigrationOptions {
   appDir: string;
   currentExePath: string;
@@ -27,94 +30,55 @@ export interface LegacyBrandMigrationResult {
   shellNotified: boolean;
 }
 
-const SHORTCUT_MIGRATION_SCRIPT_ENC = Buffer.from([
-  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-  '$ProgressPreference = "SilentlyContinue"',
-  '$ErrorActionPreference = "Stop"',
-  '$oldExe = $env:GUARD_MIGRATE_OLD_EXE',
-  '$newExe = $env:GUARD_MIGRATE_NEW_EXE',
-  '$appDir = $env:GUARD_MIGRATE_APP_DIR',
-  '$notifyMode = $env:GUARD_MIGRATE_NOTIFY_SHELL',
-  'function Norm-WinPath([string]$p) {',
-  '  if ([string]::IsNullOrWhiteSpace($p)) { return "" }',
-  '  try { $full = if (Test-Path -LiteralPath $p) { (Get-Item -LiteralPath $p -Force).FullName } else { [System.IO.Path]::GetFullPath($p) }; return $full.TrimEnd("\\").ToLowerInvariant() } catch { return $p.Trim().TrimEnd("\\").ToLowerInvariant() }',
-  '}',
-  '$oldNorm = Norm-WinPath $oldExe',
-  '$newNorm = Norm-WinPath $newExe',
-  '$scanSpecs = New-Object "System.Collections.Generic.List[object]"',
-  'if ($env:GUARD_MIGRATE_CUSTOM_DIRS) {',
-  '  foreach ($d in ($env:GUARD_MIGRATE_CUSTOM_DIRS -split "`r?`n")) {',
-  '    $trimmedDir = $d.Trim()',
-  '    if ($trimmedDir -and (Test-Path -LiteralPath $trimmedDir -PathType Container)) { $scanSpecs.Add(@{ dir = $trimmedDir; recurse = $false }) }',
-  '  }',
-  '} else {',
-  '  $desktop = [Environment]::GetFolderPath("Desktop")',
-  '  $publicDesktop = [Environment]::GetFolderPath("CommonDesktopDirectory")',
-  '  $programs = [Environment]::GetFolderPath("Programs")',
-  '  $taskbar = if ($env:APPDATA) { Join-Path $env:APPDATA "Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar" } else { "" }',
-  '  foreach ($spec in @(@{ dir = $desktop; recurse = $false }, @{ dir = $publicDesktop; recurse = $false }, @{ dir = $programs; recurse = $true }, @{ dir = $taskbar; recurse = $false })) {',
-  '    if ($spec.dir -and (Test-Path -LiteralPath $spec.dir -PathType Container)) { $scanSpecs.Add($spec) }',
-  '  }',
-  '}',
-  '$shell = New-Object -ComObject WScript.Shell',
-  '$migrated = New-Object "System.Collections.Generic.List[string]"',
-  '$seen = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)',
-  '$legacyBasePattern = "^代理地区卫士(?:\\s*-\\s*(?:快捷方式|Shortcut))?$"',
-  'foreach ($spec in $scanSpecs) {',
-  '  $files = @()',
-  '  try {',
-  '    if ($spec.recurse) { $files = @(Get-ChildItem -LiteralPath $spec.dir -Filter "*.lnk" -File -Recurse -ErrorAction SilentlyContinue) }',
-  '    else { $files = @(Get-ChildItem -LiteralPath $spec.dir -Filter "*.lnk" -File -ErrorAction SilentlyContinue) }',
-  '  } catch { continue }',
-  '  foreach ($lnk in $files) {',
-  '    if (-not $seen.Add($lnk.FullName)) { continue }',
-  '    try {',
-  '      $sc = $shell.CreateShortcut($lnk.FullName)',
-  '      $targetNorm = Norm-WinPath $sc.TargetPath',
-  '      $iconLoc = if ($sc.IconLocation) { [string]$sc.IconLocation } else { "" }',
-  '      $isLegacyName = $lnk.BaseName -match $legacyBasePattern',
-  '      $pointsToOld = $oldNorm -and ($targetNorm -eq $oldNorm)',
-  '      $pointsToNewWithLegacy = $newNorm -and ($targetNorm -eq $newNorm) -and ($isLegacyName -or ($iconLoc.ToLowerInvariant().Contains("代理地区卫士.exe")))',
-  '      if (-not ($pointsToOld -or $pointsToNewWithLegacy)) { continue }',
-  '      $sc.TargetPath = $newExe',
-  '      $sc.WorkingDirectory = $appDir',
-  '      $sc.IconLocation = "$newExe,0"',
-  '      $sc.Description = "AI 专线"',
-  '      $sc.Save()',
-  '      $finalPath = $lnk.FullName',
-  '      if ($isLegacyName) {',
-  '        $renamedPath = Join-Path $lnk.DirectoryName "AI 专线.lnk"',
-  '        if (-not (Test-Path -LiteralPath $renamedPath)) {',
-  '          try { Rename-Item -LiteralPath $lnk.FullName -NewName "AI 专线.lnk" -ErrorAction Stop; $finalPath = $renamedPath } catch { }',
-  '        }',
-  '      }',
-  '      $migrated.Add($finalPath)',
-  '    } catch { }',
-  '  }',
-  '}',
-  '$notified = $false',
-  'if (($migrated.Count -gt 0 -and $notifyMode -ne "never") -or ($notifyMode -eq "force")) {',
-  '  try {',
-  '    Add-Type -Namespace "GuardShellNotify" -Name "Native" -MemberDefinition \'[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);\' -ErrorAction SilentlyContinue | Out-Null',
-  '    [GuardShellNotify.Native]::SHChangeNotify(0x08000000, 0, [System.IntPtr]::Zero, [System.IntPtr]::Zero)',
-  '    $notified = $true',
-  '  } catch { }',
-  '}',
-  '@{ migrated = @($migrated.ToArray()); notified = $notified } | ConvertTo-Json -Compress',
-].join('\r\n'), 'utf16le').toString('base64');
-
 const SHELL_NOTIFY_ONLY_ENC = Buffer.from([
+  '$ProgressPreference = "SilentlyContinue"',
   '$ErrorActionPreference = "SilentlyContinue"',
   'Add-Type -Namespace "GuardShellNotify" -Name "Native" -MemberDefinition \'[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);\' | Out-Null',
   '[GuardShellNotify.Native]::SHChangeNotify(0x08000000, 0, [System.IntPtr]::Zero, [System.IntPtr]::Zero)',
 ].join('\r\n'), 'utf16le').toString('base64');
 
-function buildCleanPsEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
+function buildCleanPsEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.toLowerCase() === 'psmodulepath') delete env[key];
   }
   return env;
+}
+
+function collectDefaultShortcutScanSpecs(): Array<{ dir: string; maxDepth: number }> {
+  const specs: Array<{ dir: string; maxDepth: number }> = [];
+  const push = (dir: string | undefined, maxDepth: number) => {
+    if (dir && dir.trim()) specs.push({ dir: dir.trim(), maxDepth });
+  };
+  try { push(app.getPath('desktop'), 0); } catch { /* ignore */ }
+  if (process.env.PUBLIC) push(path.join(process.env.PUBLIC, 'Desktop'), 0);
+  if (process.env.APPDATA) {
+    push(path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs'), 3);
+    push(path.join(process.env.APPDATA, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar'), 0);
+  }
+  if (process.env.ProgramData) {
+    push(path.join(process.env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'), 3);
+  }
+  return specs;
+}
+
+function collectLnkFiles(dir: string, maxDepth: number, out: string[], seen: Set<string>, depth = 0): void {
+  const rawFs = getRawFs();
+  let entries;
+  try { entries = rawFs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (depth < maxDepth) collectLnkFiles(fullPath, maxDepth, out, seen, depth + 1);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.lnk')) {
+      const key = fullPath.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(fullPath);
+      }
+    }
+  }
 }
 
 export async function migrateLegacyInstallShortcutsAndExe(options: LegacyBrandMigrationOptions): Promise<LegacyBrandMigrationResult> {
@@ -127,34 +91,58 @@ export async function migrateLegacyInstallShortcutsAndExe(options: LegacyBrandMi
   const legacyExe = path.join(appDir, LEGACY_APP_EXE_NAME);
   if (!rawFs.existsSync(newExe)) return empty;
 
-  let migratedShortcuts: string[] = [];
-  let shellNotified = false;
-  try {
-    const extraEnv: Record<string, string> = {
-      GUARD_MIGRATE_OLD_EXE: legacyExe,
-      GUARD_MIGRATE_NEW_EXE: newExe,
-      GUARD_MIGRATE_APP_DIR: appDir,
-      GUARD_MIGRATE_NOTIFY_SHELL: options.notifyShell === false ? 'never' : 'auto',
-    };
-    if (options.shortcutDirs) extraEnv.GUARD_MIGRATE_CUSTOM_DIRS = [...options.shortcutDirs].join('\n');
-    const { stdout } = await execFileAsync(
-      resolveWindowsPowerShellExe(),
-      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', SHORTCUT_MIGRATION_SCRIPT_ENC],
-      { windowsHide: true, timeout: 15000, env: buildCleanPsEnv(extraEnv) },
-    );
-    const trimmed = String(stdout || '').trim();
-    if (trimmed) {
-      const parsed = JSON.parse(trimmed) as { migrated?: string[] | string; notified?: boolean };
-      if (Array.isArray(parsed.migrated)) migratedShortcuts = parsed.migrated.filter((s): s is string => typeof s === 'string');
-      else if (typeof parsed.migrated === 'string' && parsed.migrated) migratedShortcuts = [parsed.migrated];
-      shellNotified = Boolean(parsed.notified);
+  const oldNorm = canonicalizeWinFsPathLower(legacyExe);
+  const newNorm = canonicalizeWinFsPathLower(newExe);
+  const scanSpecs = options.shortcutDirs
+    ? options.shortcutDirs.map((dir) => ({ dir, maxDepth: 0 }))
+    : collectDefaultShortcutScanSpecs();
+
+  const lnkFiles: string[] = [];
+  const seen = new Set<string>();
+  for (const spec of scanSpecs) {
+    if (spec.dir && rawFs.existsSync(spec.dir)) collectLnkFiles(spec.dir, spec.maxDepth, lnkFiles, seen);
+  }
+
+  const migratedShortcuts: string[] = [];
+  for (const lnkPath of lnkFiles) {
+    try {
+      const details = shell.readShortcutLink(lnkPath);
+      const targetNorm = details.target ? canonicalizeWinFsPathLower(details.target) : '';
+      const baseName = path.basename(lnkPath, path.extname(lnkPath));
+      const isLegacyName = LEGACY_SHORTCUT_BASE_PATTERN.test(baseName);
+      const pointsToOld = Boolean(oldNorm && targetNorm === oldNorm);
+      const pointsToNewWithLegacy = Boolean(
+        newNorm && targetNorm === newNorm && (isLegacyName || (details.icon || '').toLowerCase().includes(LEGACY_APP_EXE_NAME.toLowerCase())),
+      );
+      if (!pointsToOld && !pointsToNewWithLegacy) continue;
+
+      const updated = shell.writeShortcutLink(lnkPath, 'update', {
+        target: newExe,
+        cwd: appDir,
+        icon: newExe,
+        iconIndex: 0,
+        description: 'AI 专线',
+      });
+      if (!updated) continue;
+
+      let finalPath = lnkPath;
+      if (isLegacyName) {
+        const renamedPath = path.join(path.dirname(lnkPath), 'AI 专线.lnk');
+        if (!rawFs.existsSync(renamedPath)) {
+          try {
+            rawFs.renameSync(lnkPath, renamedPath);
+            finalPath = renamedPath;
+          } catch { /* 无权限重命名时仍保留已更新目标的快捷方式 */ }
+        }
+      }
+      migratedShortcuts.push(finalPath);
+    } catch {
+      // 损坏或无权读取的第三方快捷方式跳过
     }
-  } catch (err) {
-    console.warn('[LegacyBrandMigration] 迁移快捷方式失败:', err);
   }
 
   let removedLegacyExe = false;
-  const runningNewExe = canonicalizeWinFsPathLower(options.currentExePath) === canonicalizeWinFsPathLower(newExe);
+  const runningNewExe = canonicalizeWinFsPathLower(options.currentExePath) === newNorm;
   if (runningNewExe && rawFs.existsSync(legacyExe)) {
     const maxAttempts = options.waitForLegacyExit ? 12 : 2;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -171,12 +159,13 @@ export async function migrateLegacyInstallShortcutsAndExe(options: LegacyBrandMi
     }
   }
 
-  if (removedLegacyExe && !shellNotified && options.notifyShell !== false) {
+  let shellNotified = false;
+  if ((migratedShortcuts.length > 0 || removedLegacyExe) && options.notifyShell !== false) {
     try {
       await execFileAsync(
         resolveWindowsPowerShellExe(),
         ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', SHELL_NOTIFY_ONLY_ENC],
-        { windowsHide: true, timeout: 8000, env: buildCleanPsEnv({}) },
+        { windowsHide: true, timeout: 8000, env: buildCleanPsEnv() },
       );
       shellNotified = true;
     } catch { /* ignore */ }
