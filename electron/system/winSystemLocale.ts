@@ -193,7 +193,12 @@ export async function applyWindowsTimeZoneAndRegion(
   return { ok: true, updated: latest };
 }
 
-const ONLINE_TZ_APIS: Array<{ url: (ip?: string) => string; parse: (d: Record<string, unknown>) => { country?: string; ianaTz?: string } }> = [
+export interface OnlineTimeZoneApiSpec {
+  url: (ip?: string) => string;
+  parse: (d: Record<string, unknown>) => { country?: string; ianaTz?: string };
+}
+
+const ONLINE_TZ_APIS: OnlineTimeZoneApiSpec[] = [
   {
     url: (ip) => (ip ? `https://ipwho.is/${encodeURIComponent(ip)}` : 'https://ipwho.is/'),
     parse: (d) => d.success === false ? {} : {
@@ -214,19 +219,26 @@ const ONLINE_TZ_APIS: Array<{ url: (ip?: string) => string; parse: (d: Record<st
   },
 ];
 
-export async function queryExactExitIanaTimeZone(proxyUrl: string | null, expectedIp?: string, expectedCountry?: string): Promise<string | null> {
-  const cleanIp = expectedIp?.trim() || undefined, cleanCountry = expectedCountry?.trim().toUpperCase() || undefined;
+export async function queryExactExitIanaTimeZone(
+  proxyUrl: string | null,
+  expectedCountryCode: string,
+  knownExitIp?: string | null,
+  apiSpecs: readonly OnlineTimeZoneApiSpec[] = ONLINE_TZ_APIS
+): Promise<string | null> {
+  const expected = expectedCountryCode.trim().toUpperCase();
+  if (!expected) return null;
+  const cleanIp = knownExitIp && !knownExitIp.includes(':') ? knownExitIp.trim() || undefined : undefined;
   const ctrl = new AbortController();
   try {
-    return await Promise.any(ONLINE_TZ_APIS.map(async (api, idx) => {
+    return await Promise.any(apiSpecs.map(async (api, idx) => {
       if (idx > 0) await sleep(idx * 450, undefined, { signal: ctrl.signal });
       const raw = await requestTextViaProxy(api.url(cleanIp), proxyUrl, 3200, 'application/json', 2, false, ctrl.signal);
       const { country, ianaTz } = api.parse(JSON.parse(raw) as Record<string, unknown>);
-      if (cleanCountry && country && country.trim().toUpperCase() !== cleanCountry) throw new Error('mismatch');
-      const winTz = mapIanaToWindowsTimeZone(ianaTz);
-      if (!winTz) throw new Error('unmapped');
+      if (!country || country.trim().toUpperCase() !== expected) throw new Error('mismatch');
+      const trimmedTz = ianaTz?.trim();
+      if (!trimmedTz || !mapIanaToWindowsTimeZone(trimmedTz)) throw new Error('unmapped');
       ctrl.abort();
-      return winTz;
+      return trimmedTz;
     }));
   } catch { return null; } finally { ctrl.abort(); }
 }

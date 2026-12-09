@@ -67,8 +67,10 @@ export class LocaleSyncController {
   private async runLocaleChange(operation: () => Promise<Omit<LocaleSyncResult, 'state'>>): Promise<LocaleSyncResult> {
     this.ctx.setSyncingLocale(true);
     this.ctx.emitState();
-    try { return { ...(await operation()), state: this.ctx.getSnapshot() }; }
+    let result: Omit<LocaleSyncResult, 'state'>;
+    try { result = await operation(); }
     finally { this.ctx.setSyncingLocale(false); this.ctx.emitState(); }
+    return { ...result, state: this.ctx.getSnapshot() };
   }
 
   public resolveLocaleSyncTarget(): { ok: true; targetCode: string; claudeCode: string } | { ok: false; message: string } {
@@ -211,7 +213,6 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   private updateStateProvider: (() => UpdateStateSnapshot) | null = null;
   private localEnvTimer: NodeJS.Timeout | null = null;
   private envWatcherAbort: AbortController | null = null;
-  private envTickCounter = 0;
   private winLocaleWriteEpoch = 0;
   private lastLocaleReadErrorLog: string | null = null;
 
@@ -404,9 +405,8 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     };
     const runEnvTick = async () => {
       if (this.stopped) return;
-      this.envTickCounter = (this.envTickCounter + 1) % 2;
       try { if (await this.antigravity.pollRunningProcesses(this.configStore.get().antigravityDedicatedPort)) this.emitState(); } catch { /* non-blocking */ }
-      if (this.envTickCounter === 0 && !this.syncingLocale) {
+      if (!this.syncingLocale) {
         try { await this.pollWindowsLocaleOnce(); }
         catch (err) { this.logs.add('warn', `系统时区/区域巡检异常：${err instanceof Error ? err.message : String(err)}`); }
       }

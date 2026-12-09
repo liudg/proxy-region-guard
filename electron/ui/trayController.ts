@@ -216,14 +216,18 @@ export class TrayController {
         label: state.claudeState.running ? '停止 Claude 并切回北京时间' : '切回北京时间',
         enabled: !isChinaDefault && !state.isSyncingLocale,
         click: () => {
-          if (state.claudeState.running || state.claudeState.authorizedSession) {
-            void dialog.showMessageBox({
-              type: 'warning', buttons: ['关闭 Claude 并切回北京时间', '取消'], defaultId: 0, cancelId: 1, title: '切回北京时间',
-              message: '切回北京时间前，将先安全关闭正在运行的 Claude，防止账号暴露真实时区，确认继续？',
-            }).then((res) => { if (res.response === 0) void coordinator.restoreDefaultChinaLocale(); });
-            return;
-          }
-          void coordinator.restoreDefaultChinaLocale();
+          const latest = coordinator.getSnapshot();
+          const claudeActive = latest.claudeState.running || latest.claudeState.authorizedSession;
+          void dialog.showMessageBox({
+            type: claudeActive ? 'warning' : 'question',
+            buttons: [claudeActive ? '关闭 Claude 并切回北京时间' : '确认切回北京时间', '取消'],
+            defaultId: 0,
+            cancelId: 1,
+            title: '切回北京时间',
+            message: claudeActive
+              ? '切回北京时间前，将先安全关闭正在运行的 Claude，防止账号暴露真实时区，确认继续？'
+              : `将把电脑系统时区与区域从「${latest.winLocale.regionName || '海外'}」恢复为北京时间（中国），确认继续？`,
+          }).then((res) => { if (res.response === 0) void coordinator.restoreDefaultChinaLocale(); });
         },
       },
       { type: 'separator' },

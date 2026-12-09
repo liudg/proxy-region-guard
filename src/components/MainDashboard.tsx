@@ -24,7 +24,8 @@ export const MainDashboard: React.FC = () => {
   const { state } = ctrl;
   const { config, updateState, winLocale, claudeState, isSyncingLocale } = state;
 
-  const claudeConfirmInfo: { title: string; message: string; confirmLabel: string } | null = ctrl.pendingClaudeConfirm
+  const isClaudeActive = Boolean(claudeState.running || claudeState.authorizedSession);
+  const claudeConfirmInfo: { title: string; message: string; confirmLabel: string; destructive?: boolean } | null = ctrl.pendingClaudeConfirm
     ? ctrl.pendingClaudeConfirm.type === 'switch-node'
       ? {
           title: '更换线路将关闭当前 Claude',
@@ -44,11 +45,19 @@ export const MainDashboard: React.FC = () => {
           confirmLabel: '确认生效',
         }
       : ctrl.pendingClaudeConfirm.type === 'restore-locale'
-      ? {
-          title: '切回北京时间前需关闭 Claude',
-          message: '为避免暴露真实时区，将先安全关闭正在运行的 Claude 会话。',
-          confirmLabel: '关闭并切回',
-        }
+      ? isClaudeActive
+        ? {
+            title: '切回北京时间前需关闭 Claude',
+            message: '为避免暴露真实时区，将先安全关闭正在运行的 Claude 会话，并将电脑恢复为北京时间。',
+            confirmLabel: '关闭并切回',
+            destructive: true,
+          }
+        : {
+            title: '确认切回北京时间？',
+            message: `将把电脑系统时区与区域从「${winLocale.regionName || '海外'}」恢复为北京时间（中国）。`,
+            confirmLabel: '确认切回',
+            destructive: false,
+          }
       : ctrl.pendingClaudeConfirm.type === 'disable-claude-cli'
       ? {
           title: '关闭终端 claude 保护？',
@@ -229,6 +238,7 @@ export const MainDashboard: React.FC = () => {
         title={claudeConfirmInfo?.title || ''}
         message={claudeConfirmInfo?.message || ''}
         confirmLabel={claudeConfirmInfo?.confirmLabel || '确认'}
+        destructive={claudeConfirmInfo?.destructive ?? true}
         disabled={ctrl.isSwitchingNode || isSyncingLocale || ctrl.isActionBusy || ctrl.isUpdatingCli}
         onConfirm={handleConfirmClaude}
         onCancel={handleCancelClaudeConfirm}

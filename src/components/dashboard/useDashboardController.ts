@@ -103,7 +103,12 @@ export function useDashboardController() {
   useEffect(() => {
     if (!state) return;
     const claudeActive = Boolean(state.claudeState.running || state.claudeState.authorizedSession);
+    const isChinaDefault =
+      isWindowsLocaleReadable(state.winLocale) &&
+      state.winLocale.regionCode.toUpperCase() === DEFAULT_CHINA_REGION_CODE &&
+      state.winLocale.timeZoneId.toLowerCase() === DEFAULT_CHINA_TIMEZONE_ID.toLowerCase();
     if (!claudeActive && pendingClaudeConfirm && pendingClaudeConfirm.type !== 'restore-locale') setPendingClaudeConfirm(null);
+    if (isChinaDefault && pendingClaudeConfirm?.type === 'restore-locale') setPendingClaudeConfirm(null);
     if (!claudeActive && pendingUpdateConfirm) setPendingUpdateConfirm(false);
   }, [state, pendingClaudeConfirm, pendingUpdateConfirm]);
 
@@ -225,9 +230,8 @@ export function useDashboardController() {
     return runActionResult(scope, setIsActionBusy, () => window.guardAPI.restoreDefaultChinaLocale());
   };
   const handleClickRestoreChinaLocale = () => {
-    if (!state) return;
-    if (state.claudeState.running || state.claudeState.authorizedSession) return void setPendingClaudeConfirm({ type: 'restore-locale' });
-    void executeRestoreChinaLocale();
+    if (!state || state.isSyncingLocale || isActionBusy) return;
+    setPendingClaudeConfirm({ type: 'restore-locale' });
   };
 
   const handleLaunchClaude = async () => {

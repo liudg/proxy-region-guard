@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import * as http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClashMonitor } from '../electron/clash';
 import { buildClaudeRuntimeStateSnapshot, evaluateClaudeFullSafety, evaluateClaudeLocalSafety, hasConfirmedClaudeProbeViolation, ProbeEngine } from '../electron/guard';
 import { PrivateProxyService } from '../electron/kernel';
-import { ConfigStore, createUnreadableWindowsLocaleState, GeoIpService, parseRegSzValue, parseWindowsGeoRegionCode, readWindowsLocaleState } from '../electron/system';
-import { isWindowsLocaleReadable } from '../src/shared/timezones';
-import type { ProbeResult, WindowsLocaleState } from '../src/shared/types';
-import { regAddValue, regDeleteTree } from './consensus/testHarness';
+import { ConfigStore, createUnreadableWindowsLocaleState, GeoIpService, OnlineTimeZoneApiSpec, parseRegSzValue, parseWindowsGeoRegionCode, queryExactExitIanaTimeZone, readWindowsLocaleState } from '../electron/system';
+import { isWindowsLocaleReadable, resolveWindowsTimeZoneForCountry } from '../src/shared/timezones';
+import type { AppStateSnapshot, ProbeResult, WindowsLocaleState } from '../src/shared/types';
+import { closeServer, listen, regAddValue, regDeleteTree } from './consensus/testHarness';
 
 export async function validateWindowsLocaleHandling(root: string, coreDir: string): Promise<void> {
   const emptyNameWithNation = ['', 'HKEY_CURRENT_USER\\Control Panel\\International\\Geo', '    Name    REG_SZ    ', '    Nation    REG_SZ    122', ''].join('\r\n');
@@ -118,7 +119,65 @@ export async function validateWindowsLocaleHandling(root: string, coreDir: strin
     assert.equal(coldUnreadable.regionCode, '');
     assert.equal(coldUnreadable.timeZoneId, '');
     assert.equal(isWindowsLocaleReadable(coldUnreadable), false);
-    console.log('通过：真实 Windows 注册表时区/区域读取 Fail-Closed、Nation GeoID 回退、瞬时抖动复读抑制与确认变更熔断');
+
+    // 验证 LocaleSyncController.runLocaleChange 返回快照时 isSyncingLocale 已复位，避免前端按钮卡在「切换中…」
+    const observedSyncFlags: boolean[] = [];
+    const onStateChanged = (snap: AppStateSnapshot) => { observedSyncFlags.push(snap.isSyncingLocale); };
+    engine.on('state-changed', onStateChanged);
+    try {
+      const syncResult = await engine.syncSystemLocaleToClaude();
+      assert.equal(syncResult.ok, false);
+      assert.deepEqual(observedSyncFlags, [true, false]);
+      assert.equal(syncResult.state.isSyncingLocale, false);
+      assert.equal(engine.getSnapshot().isSyncingLocale, false);
+    } finally {
+      engine.off('state-changed', onStateChanged);
+    }
+
+    // 验证多时区国家查询参数顺序（expectedCountryCode, knownExitIp）、Fail-Closed 国家校验与 IANA 返回值
+    const requestedUrls: string[] = [];
+    const tzServer = http.createServer((req, res) => {
+      requestedUrls.push(req.url || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/ok/198.51.100.42') {
+        res.end(JSON.stringify({ success: true, country_code: 'US', timezone: { id: 'America/New_York' } }));
+      } else if (req.url === '/ok/') {
+        res.end(JSON.stringify({ success: true, country_code: 'US', timezone: { id: 'America/Chicago' } }));
+      } else if (req.url?.startsWith('/mismatch/')) {
+        res.end(JSON.stringify({ success: true, country_code: 'CA', timezone: { id: 'America/Toronto' } }));
+      } else if (req.url?.startsWith('/missing-country/')) {
+        res.end(JSON.stringify({ success: true, timezone: { id: 'America/New_York' } }));
+      } else {
+        res.end(JSON.stringify({ success: false }));
+      }
+    });
+    const tzPort = await listen(tzServer);
+    const parseIpWho: OnlineTimeZoneApiSpec['parse'] = (d) =>
+      d.success === false ? {} : {
+        country: typeof d.country_code === 'string' ? d.country_code : undefined,
+        ianaTz: typeof (d.timezone as Record<string, unknown>)?.id === 'string' ? String((d.timezone as Record<string, unknown>).id) : undefined,
+      };
+    try {
+      const okSpec: OnlineTimeZoneApiSpec = { url: (ip) => `http://127.0.0.1:${tzPort}/ok/${ip ? encodeURIComponent(ip) : ''}`, parse: parseIpWho };
+      const mismatchSpec: OnlineTimeZoneApiSpec = { url: (ip) => `http://127.0.0.1:${tzPort}/mismatch/${ip ? encodeURIComponent(ip) : ''}`, parse: parseIpWho };
+      const missingCountrySpec: OnlineTimeZoneApiSpec = { url: (ip) => `http://127.0.0.1:${tzPort}/missing-country/${ip ? encodeURIComponent(ip) : ''}`, parse: parseIpWho };
+
+      const exactUs = await queryExactExitIanaTimeZone(null, 'US', '198.51.100.42', [okSpec]);
+      assert.equal(exactUs, 'America/New_York');
+      assert.ok(requestedUrls.includes('/ok/198.51.100.42'));
+      assert.deepEqual(resolveWindowsTimeZoneForCountry('US', exactUs), { windowsTimeZoneId: 'Eastern Standard Time', fromExactIp: true });
+
+      const exactIpv6Fallback = await queryExactExitIanaTimeZone(null, 'US', '2001:db8::1', [okSpec]);
+      assert.equal(exactIpv6Fallback, 'America/Chicago');
+      assert.ok(requestedUrls.includes('/ok/'));
+
+      const failClosed = await queryExactExitIanaTimeZone(null, 'US', '198.51.100.42', [mismatchSpec, missingCountrySpec]);
+      assert.equal(failClosed, null);
+    } finally {
+      await closeServer(tzServer);
+    }
+
+    console.log('通过：真实 Windows 注册表时区/区域读取 Fail-Closed、Nation GeoID 回退、瞬时抖动复读抑制、同步状态复位与精确 IANA 时区查询');
   } finally {
     engine.stop();
     await service.shutdown();
