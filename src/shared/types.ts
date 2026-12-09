@@ -1,9 +1,11 @@
 export type GuardStatus = 'checking' | 'unset' | 'ok' | 'mismatch' | 'error';
 export type PrivateChannelId = 'claude' | 'antigravity';
+export type ThemeMode = 'system' | 'light' | 'dark';
 export type UpdateStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'downloaded' | 'applying' | 'error';
 export type UpdateDeliveryMode = 'asar' | 'full-zip';
 
 export interface AppConfig {
+  themeMode: ThemeMode;
   heartbeatIntervalSec: number;
   alertSoundEnabled: boolean;
   closeToTray: boolean;
@@ -22,7 +24,7 @@ export interface AppConfig {
   antigravityClashProfileName: string | null;
   antigravityDedicatedPort: number;
   antigravityExePath: string;
-  dedicatedCliCommands: string[];
+  antigravityCliEnabled: boolean;
   autoCheckUpdates: boolean;
   useUpdateMirrorFallback: boolean;
 }
@@ -80,7 +82,7 @@ export interface ClaudeRuntimeState {
 
 export interface AntigravityRuntimeState {
   detectedExePath: string | null; installType: 'standard' | 'custom' | 'not-found';
-  running: boolean; uiProcessCount: number; languageServerCount: number; totalProcessCount: number;
+  running: boolean; uiProcessCount: number; languageServerCount: number; totalProcessCount: number; cliSessionCount: number;
   proxiedSession: boolean; canLaunch: boolean; launchHint: string | null;
   isProbingNode: boolean; nodeProbe: ProbeResult | null; nodeProbeError: string | null;
 }
@@ -92,7 +94,7 @@ export interface CliCommandStatusItem {
 
 export interface CliProtectionState {
   shimsDir: string; userPathRegistered: boolean; pathSyncError: string | null;
-  claudeCli: CliCommandStatusItem; dedicatedClis: CliCommandStatusItem[]; totalDedicatedActiveSessions: number;
+  claudeCli: CliCommandStatusItem; antigravityCli: CliCommandStatusItem;
 }
 
 export interface GuardEventLog { id: string; timestamp: number; level: 'info' | 'success' | 'warn' | 'danger'; message: string; }

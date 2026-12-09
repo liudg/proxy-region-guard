@@ -17,7 +17,7 @@ import { GuardCoordinator } from '../electron/guard';
 import { PrivateProxyService } from '../electron/kernel';
 import { requestTextViaProxy } from '../electron/net';
 import { canonicalizeWinFsPathLower, ConfigStore, GeoIpService, isClaudeCodeRuntimeCommandLine, isPidAlive, resolveWindowsPowerShellExe } from '../electron/system';
-import { validateDedicatedCliCommand } from '../src/shared/cliCommands';
+import { ANTIGRAVITY_CLI_COMMAND, normalizeCliCommandName } from '../src/shared/cliCommands';
 import { closeServer, freePort, listen, regAddValue, regDeleteTree, regQueryRaw, root, stageMihomoCore, until, writeVergeProfile } from './consensus/testHarness';
 
 const tlsCertPath = process.env.GUARD_TEST_TLS_CERT, tlsKeyPath = process.env.GUARD_TEST_TLS_KEY;
@@ -84,8 +84,9 @@ function sendRawPipeRequest(pipeName: string, payload: unknown): Promise<Record<
 }
 
 async function run(): Promise<void> {
-  for (const bad of ['claude', 'claude.exe', 'claude-code', 'powershell', 'node']) assert.equal(validateDedicatedCliCommand(bad).ok, false);
-  for (const good of ['codex', 'OpenCode.exe']) assert.equal(validateDedicatedCliCommand(good).ok, true);
+  assert.equal(ANTIGRAVITY_CLI_COMMAND, 'agy');
+  assert.equal(normalizeCliCommandName('AGY.exe'), 'agy');
+  assert.equal(normalizeCliCommandName('  Claude.cmd  '), 'claude');
 
   assert.equal(isClaudeCodeRuntimeCommandLine('"C:\\Program Files\\nodejs\\node.exe" --no-warnings "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" -p "hello"'), true);
   assert.equal(isClaudeCodeRuntimeCommandLine('node.exe --dns-result-order ipv4first "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" -p "hello"'), true);
@@ -227,15 +228,23 @@ async function run(): Promise<void> {
   const npmStyleCmd = ['@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0',
     'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"', '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')',
     'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\cli-worker.cjs" %*', ''].join('\r\n');
-  for (const cmdName of ['claude', 'claude-code', 'codex']) fs.writeFileSync(path.join(realCliBinDir, `${cmdName}.cmd`), npmStyleCmd, 'utf-8');
-  fs.writeFileSync(path.join(realCliBinDir, 'my-agent.cmd'), `@ECHO off\r\nSETLOCAL\r\nSET "MY_CUSTOM_BOOT=custom_prelude_preserved"\r\n"${nodeBin}" "%~dp0cli-worker.cjs" %*\r\n`, 'utf-8');
+  for (const cmdName of ['claude', 'claude-code', 'agy']) fs.writeFileSync(path.join(realCliBinDir, `${cmdName}.cmd`), npmStyleCmd, 'utf-8');
+  const customAgyDir = path.join(root, 'custom-agy-bin');
+  fs.mkdirSync(customAgyDir, { recursive: true });
+  fs.writeFileSync(path.join(customAgyDir, 'agy.cmd'), `@ECHO off\r\nSETLOCAL\r\nSET "MY_CUSTOM_BOOT=custom_prelude_preserved"\r\n"${nodeBin}" "${cliWorkerJs}" %*\r\n`, 'utf-8');
 
   const nodeBinDir = path.dirname(nodeBin), psExe = resolveWindowsPowerShellExe(), comspec = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
   const testRegSubKey = `Software\\ProxyRegionGuardCliTest-${process.pid}-${randomUUID().slice(0, 8)}`;
   const testRegRoot = `HKCU\\${testRegSubKey}`, tzKey = `${testRegRoot}\\Tz`, geoKey = `${testRegRoot}\\Geo`, envSubKey = `${testRegSubKey}\\Environment`, envRegFull = `HKCU\\${envSubKey}`;
 
   const [claudePort, agPort] = await Promise.all([freePort(), freePort()]);
-  const store = new ConfigStore(), privateProxies = new PrivateProxyService(path.join(root, 'private-proxies'), coreDir);
+  const legacyConfigPath = path.join(app.getPath('userData'), 'guard-config.json');
+  fs.mkdirSync(path.dirname(legacyConfigPath), { recursive: true });
+  fs.writeFileSync(legacyConfigPath, JSON.stringify({ dedicatedCliCommands: ['codex', 'AGY.exe'] }), 'utf-8');
+  const migratedStore = new ConfigStore();
+  assert.equal(migratedStore.get().antigravityCliEnabled, true);
+  assert.equal(migratedStore.get().themeMode, 'system');
+  const store = migratedStore, privateProxies = new PrivateProxyService(path.join(root, 'private-proxies'), coreDir);
   let coordinator: GuardCoordinator | null = null;
 
   try {
@@ -245,21 +254,24 @@ async function run(): Promise<void> {
 
     store.update({
       dedicatedProxyPort: claudePort, antigravityDedicatedPort: agPort, claudeCliEnabled: true, claudeExclusiveGuard: false,
-      claudeLockExitIp: true, claudeForceIpv4: true, heartbeatIntervalSec: 5, dedicatedCliCommands: ['codex', 'my-agent'],
+      claudeLockExitIp: true, claudeForceIpv4: true, heartbeatIntervalSec: 5, antigravityCliEnabled: true,
       autoCheckUpdates: false, alertSoundEnabled: false,
     });
     coordinator = new GuardCoordinator(store, geo, new ClashMonitor(vergeDir), privateProxies, { timeZoneKeyPath: tzKey, geoKeyPath: geoKey, retryAttempts: 1 });
     coordinator.cliShims.setDefaultSyncOverrides({ userDataDir: root, registrySubKeyOverride: envSubKey, skipBroadcastSettingChange: true });
 
     const shimsDir = coordinator.cliShims.getShimsDir(root);
-    const baseSyncOpts = { userDataDir: root, claudeCliEnabled: true, claudeDedicatedPort: claudePort, dedicatedCliCommands: ['codex', 'my-agent'], antigravityDedicatedPort: agPort, registrySubKeyOverride: envSubKey, skipBroadcastSettingChange: true };
+    fs.mkdirSync(shimsDir, { recursive: true });
+    for (const stale of ['codex.exe', 'codex.cmd', 'codex.policy.json']) fs.writeFileSync(path.join(shimsDir, stale), 'stale', 'utf-8');
+    const baseSyncOpts = { userDataDir: root, claudeCliEnabled: true, claudeDedicatedPort: claudePort, antigravityCliEnabled: true, antigravityDedicatedPort: agPort, registrySubKeyOverride: envSubKey, skipBroadcastSettingChange: true };
     await coordinator.cliShims.sync(baseSyncOpts);
     assert.equal(await readIsShimsInUserPath(shimsDir, envSubKey), true);
     assert.ok(regQueryRaw(envRegFull, 'Path').includes('%USERPROFILE%\\CustomBin'));
+    for (const stale of ['codex.exe', 'codex.cmd', 'codex.policy.json']) assert.equal(fs.existsSync(path.join(shimsDir, stale)), false);
 
     const claudeRawShimExe = path.join(shimsDir, 'claude.exe'), claudeShimExe = path.join(shimsDir, 'claude-code.exe');
-    const codexShimExe = path.join(shimsDir, 'codex.exe'), customShimExe = path.join(shimsDir, 'my-agent.exe');
-    for (const base of ['claude', 'claude-code', 'codex', 'my-agent']) {
+    const agyShimExe = path.join(shimsDir, 'agy.exe');
+    for (const base of ['claude', 'claude-code', 'agy']) {
       assert.equal(fs.existsSync(path.join(shimsDir, `${base}.exe`)), true);
       assert.equal(fs.existsSync(path.join(shimsDir, `${base}.cmd`)), true);
       assert.equal(fs.existsSync(path.join(shimsDir, `${base}.ps1`)), false);
@@ -275,7 +287,7 @@ async function run(): Promise<void> {
     fs.writeFileSync(fakeShadowClaude, 'MZ', 'utf-8');
     await coordinator.cliShims.sync({ ...baseSyncOpts, simulatedSystemPath: fakeSystemShadowDir });
     const shadowedStatus = coordinator.cliShims.inspectCommandsStatus({
-      userDataDir: root, claudeCliEnabled: true, dedicatedCliCommands: ['codex', 'my-agent'],
+      userDataDir: root, claudeCliEnabled: true, antigravityCliEnabled: true,
       activeClaudeCommands: new Map(), activeDedicatedCommands: new Map(), pathEnvOverride: `${fakeSystemShadowDir};${shimsDir};${realCliBinDir}`,
     });
     assert.equal(shadowedStatus.claudeCli.shimReady, false);
@@ -289,7 +301,7 @@ async function run(): Promise<void> {
         const shortShadowDir = path.join(shortRoot, 'fake-hklm-bin', 'AnthropicClaude'), shortShimsDir = path.join(shortRoot, 'shims'), shortRealDir = path.join(shortRoot, 'real-cli-bin');
         assert.equal(canonicalizeWinFsPathLower(path.join(shortRoot, 'nonexistent-child', 'claude.exe')), canonicalizeWinFsPathLower(path.join(root, 'nonexistent-child', 'claude.exe')));
         const shortStatus = coordinator.cliShims.inspectCommandsStatus({
-          userDataDir: shortRoot, claudeCliEnabled: true, dedicatedCliCommands: ['codex', 'my-agent'],
+          userDataDir: shortRoot, claudeCliEnabled: true, antigravityCliEnabled: true,
           activeClaudeCommands: new Map(), activeDedicatedCommands: new Map(), pathEnvOverride: `${shortShadowDir};${shortShimsDir};${shortRealDir}`,
         });
         assert.equal(canonicalizeWinFsPathLower(shortStatus.claudeCli.shadowedByPath || ''), canonicalizeWinFsPathLower(fakeShadowClaude));
@@ -354,39 +366,45 @@ async function run(): Promise<void> {
     await assert.rejects(openPureIpTlsViaHttpProxy(agPort, '198.51.100.10', 443, 'claude.ai'));
     console.log('通过：非 Claude 通道硬拦截域名/附属域名/纯 IP TLS SNI/官方 CIDR，并支持遗留内核原地热补齐规则');
 
-    const plainTargetUrl = `http://codex-echo.local:${plainHttpPort}/codex-ping`;
-    const codexRes = await runCommandCapture(psExe, ['-NoProfile', '-NonInteractive', '-Command', `codex call-codex-http '${plainTargetUrl}'`], cliTestEnv);
-    assert.equal(codexRes.code, 0, codexRes.stderr);
-    assert.equal(JSON.parse(codexRes.stdout).ok, true);
-    const codexMarker = JSON.parse(fs.readFileSync(markerFile, 'utf-8'));
-    assert.equal(codexMarker.httpProxy, `http://127.0.0.1:${agPort}`);
-    assert.equal(codexMarker.allProxy, `socks5h://127.0.0.1:${agPort}`);
-    assert.equal(codexMarker.wsProxy, `http://127.0.0.1:${agPort}`);
-    assert.equal(codexMarker.npmNoProxy, null);
-    assert.equal(codexMarker.npmHttpsProxy, null);
+    const plainTargetUrl = `http://codex-echo.local:${plainHttpPort}/agy-ping`;
+    const agyRes = await runCommandCapture(psExe, ['-NoProfile', '-NonInteractive', '-Command', `agy call-codex-http '${plainTargetUrl}'`], cliTestEnv);
+    assert.equal(agyRes.code, 0, agyRes.stderr);
+    assert.equal(JSON.parse(agyRes.stdout).ok, true);
+    const agyMarker = JSON.parse(fs.readFileSync(markerFile, 'utf-8'));
+    assert.equal(agyMarker.httpProxy, `http://127.0.0.1:${agPort}`);
+    assert.equal(agyMarker.allProxy, `socks5h://127.0.0.1:${agPort}`);
+    assert.equal(agyMarker.wsProxy, `http://127.0.0.1:${agPort}`);
+    assert.equal(agyMarker.npmNoProxy, null);
+    assert.equal(agyMarker.npmHttpsProxy, null);
 
     const injectionFile = path.join(root, 'cmd-injected-pwn.txt');
     const customArgs = ['echo-custom', 'C:\\workspace\\', 'hello --settings=C:\\untrusted\\leak.json', `safe "quote" & echo PWN > "${injectionFile}"`, '%USERPROFILE%\\literal'];
-    const customBatchRes = await runCommandCapture(customShimExe, customArgs, cliTestEnv);
+    const customAgyEnv: NodeJS.ProcessEnv = { ...cliTestEnv, PATH: `${shimsDir};${customAgyDir};${nodeBinDir};${process.env.PATH || ''}` };
+    const customBatchRes = await runCommandCapture(agyShimExe, customArgs, customAgyEnv);
     assert.equal(customBatchRes.code, 0, customBatchRes.stderr);
     assert.deepEqual(JSON.parse(customBatchRes.stdout), customArgs);
     assert.equal(fs.existsSync(injectionFile), false);
     assert.equal(JSON.parse(fs.readFileSync(markerFile, 'utf-8')).customBootVar, 'custom_prelude_preserved');
 
-    const lockedCodexHolder = spawn(codexShimExe, ['hold-idle'], { env: cliTestEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const lockedAgyHolder = spawn(agyShimExe, ['hold-idle'], { env: cliTestEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let holderOut = '';
-    lockedCodexHolder.stdout?.on('data', (c: Buffer) => { holderOut += c.toString('utf8'); });
-    await until(() => holderOut.includes('HOLD_READY'), 8000, 40, '长驻 codex 垫片进程未就绪');
+    lockedAgyHolder.stdout?.on('data', (c: Buffer) => { holderOut += c.toString('utf8'); });
+    await until(() => holderOut.includes('HOLD_READY'), 8000, 40, '长驻 agy 垫片进程未就绪');
     try {
       const altTemplatePath = path.join(root, 'upgraded-shim-template.exe');
       const upgradedBytes = Buffer.concat([fs.readFileSync(path.resolve('dist-electron/guard-cli-shim.exe')), Buffer.from('GUARD_UPGRADE_V2')]);
       fs.writeFileSync(altTemplatePath, upgradedBytes);
       const hotSyncRes = await coordinator.cliShims.sync({ ...baseSyncOpts, shimTemplateExePath: altTemplatePath });
       assert.equal(hotSyncRes.pathSyncError, null);
-      assert.equal(fs.readFileSync(codexShimExe).length, upgradedBytes.length);
-    } finally { await killAndWaitChildExit(lockedCodexHolder); }
+      assert.equal(fs.readFileSync(agyShimExe).length, upgradedBytes.length);
+      // Disabling agy CLI must NOT kill already-running agy sessions
+      await coordinator.updateConfig({ antigravityCliEnabled: false });
+      await delay(250);
+      assert.equal(lockedAgyHolder.exitCode, null, '关闭 agy 接管不得强杀运行中的 agy 会话');
+      await coordinator.updateConfig({ antigravityCliEnabled: true });
+    } finally { await killAndWaitChildExit(lockedAgyHolder); }
     await coordinator.cliShims.sync(baseSyncOpts);
-    console.log('通过：自定义批处理逻辑保留与防注入、污染环境变量清除、运行中 .exe 无损重命名热替换');
+    console.log('通过：agy 旧配置迁移、遗留 codex 清理、防注入批处理保留、非侵入关停与运行中 .exe 无损热替换');
 
     regAddValue(tzKey, 'TimeZoneKeyName', 'Tokyo Standard Time');
     regAddValue(geoKey, 'Name', 'JP'); regAddValue(geoKey, 'Nation', '122');
@@ -458,7 +476,7 @@ async function run(): Promise<void> {
     }
 
     const hostNativeClaudePath = coordinator.cliShims.inspectCommandsStatus({
-      userDataDir: root, claudeCliEnabled: true, dedicatedCliCommands: [], activeClaudeCommands: new Map(),
+      userDataDir: root, claudeCliEnabled: true, antigravityCliEnabled: false, activeClaudeCommands: new Map(),
       activeDedicatedCommands: new Map(), pathEnvOverride: `${shimsDir};${process.env.PATH || ''}`,
     }).claudeCli.detectedTargetPath;
     const realCliBinPrefix = `${canonicalizeWinFsPathLower(realCliBinDir)}\\`;
@@ -520,7 +538,7 @@ async function run(): Promise<void> {
     await claudeStopWait;
     await until(() => !isPidAlive(exitTreePids.childPid) && !isPidAlive(exitTreePids.grandchildPid), 3000, 50);
 
-    assert.equal((await runCommandCapture(codexShimExe, ['call-codex-http', plainTargetUrl], cliTestEnv)).code, 0);
+    assert.equal((await runCommandCapture(agyShimExe, ['call-codex-http', plainTargetUrl], cliTestEnv)).code, 0);
 
     const survivingAgRuntime = JSON.parse(fs.readFileSync(path.join(agKernelDir, 'runtime.json'), 'utf-8')) as { pid: number; revision: string; endpoint: { pipePath: string; secret: string } };
     assert.equal(isPidAlive(survivingAgRuntime.pid), true);
@@ -529,7 +547,7 @@ async function run(): Promise<void> {
     ruleStrippedObj.rules = ['MATCH,guard-selected-outbound'];
     await mihomoRequest(survivingAgRuntime.endpoint, '/configs?force=true', 'PUT', { payload: yaml.dump(ruleStrippedObj, { noRefs: true, lineWidth: -1 }) });
     fs.rmSync(markerFile, { force: true });
-    assert.notEqual((await runCommandCapture(codexShimExe, ['call-codex-http', plainTargetUrl], cliTestEnv)).code, 0);
+    assert.notEqual((await runCommandCapture(agyShimExe, ['call-codex-http', plainTargetUrl], cliTestEnv)).code, 0);
     assert.equal(fs.existsSync(markerFile), false);
     await mihomoRequest(survivingAgRuntime.endpoint, '/configs?force=true', 'PUT', { payload: fullIsolationYaml });
 
@@ -541,15 +559,15 @@ async function run(): Promise<void> {
     await new Promise<void>((r) => offlineHijacker.once('listening', r));
     try {
       fs.rmSync(markerFile, { force: true });
-      assert.notEqual((await runCommandCapture(codexShimExe, ['call-codex-http', plainTargetUrl], cliTestEnv)).code, 0);
+      assert.notEqual((await runCommandCapture(agyShimExe, ['call-codex-http', plainTargetUrl], cliTestEnv)).code, 0);
       assert.equal(fs.existsSync(markerFile), false);
       assert.equal(offlineHijackConnections, 0);
     } finally { await closeServer(offlineHijacker); }
-    console.log('通过：托盘退出卫士同步清场 Claude，且离线专属代理垫片经 GetExtendedTcpTable 拦截端口抢占');
+    console.log('通过：托盘退出同步清场 Claude，且离线 agy 垫片经 GetExtendedTcpTable 拦截端口抢占');
 
-    await coordinator.cliShims.sync({ ...baseSyncOpts, claudeCliEnabled: false, dedicatedCliCommands: [], registrySubKeyOverride: envSubKey });
+    await coordinator.cliShims.sync({ ...baseSyncOpts, claudeCliEnabled: false, antigravityCliEnabled: false, registrySubKeyOverride: envSubKey });
     assert.equal(await readIsShimsInUserPath(shimsDir, envSubKey), false);
-    for (const base of ['claude', 'claude-code', 'codex', 'my-agent']) {
+    for (const base of ['claude', 'claude-code', 'agy']) {
       for (const ext of ['.exe', '.cmd', '.ps1', '.policy.json']) assert.equal(fs.existsSync(path.join(shimsDir, `${base}${ext}`)), false);
     }
     assert.ok(regQueryRaw(envRegFull, 'Path').includes('%USERPROFILE%\\CustomBin'));

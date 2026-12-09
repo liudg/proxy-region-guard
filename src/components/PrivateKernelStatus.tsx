@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { AppStateSnapshot, PrivateChannelId, PrivateChannelState } from '../shared/types';
+import { InlineConfirmBar } from './dashboard/LauncherShared';
 
 export const PrivateKernelStatus: React.FC<{
   channel: PrivateChannelId;
@@ -42,20 +43,20 @@ export const PrivateKernelStatus: React.FC<{
   if (!needsNotice) return null;
 
   return (
-    <div className={`channel-notice-box ${combinedErr || state.phase === 'error' ? 'is-error' : ''}`}>
+    <div className={`mac-kernel-notice ${combinedErr || state.phase === 'error' ? 'is-err' : ''}`}>
       {(state.phase === 'starting' || state.phase === 'recovering') && (
-        <div className="channel-notice-row">
+        <div className="mac-kernel-row">
           <RefreshCw size={13} className="spin" />
-          <span>{state.phase === 'starting' ? '正在连接所选线路...' : `线路短暂断开，正在自动重连（${state.restartAttempts}/3）...`}</span>
+          <span>{state.phase === 'starting' ? '正在连接所选线路…' : `线路短暂断开，正在自动重连（${state.restartAttempts}/3）…`}</span>
         </div>
       )}
 
       {(state.phase === 'error' || combinedErr) && (
-        <div className="channel-notice-row">
-          <AlertTriangle size={14} className="notice-err-icon" />
-          <span className="channel-notice-err-text">{combinedErr || '线路服务未能正常连接'}</span>
+        <div className="mac-kernel-row">
+          <AlertTriangle size={13} className="mac-kernel-err-icon" />
+          <span className="mac-kernel-err-text">{combinedErr || '线路服务未能正常连接'}</span>
           {state.nodeName && (
-            <button type="button" className="btn-secondary btn-compact" disabled={btnDisabled} onClick={() => trigger(false)}>
+            <button type="button" className="mac-btn mac-btn-secondary mac-btn-sm" disabled={btnDisabled} onClick={() => trigger(false)}>
               重新连接
             </button>
           )}
@@ -63,34 +64,34 @@ export const PrivateKernelStatus: React.FC<{
       )}
 
       {state.sourceStatus === 'changed' && (
-        <div className="channel-notice-row">
-          <span>Clash 订阅中的该线路配置有更新（当前仍保持原有稳定连接）</span>
-          <button type="button" className="btn-secondary btn-compact" disabled={btnDisabled} onClick={() => trigger(true)}>
+        <div className="mac-kernel-row">
+          <span>Clash 订阅中的该线路配置有更新（当前保持原稳定连接）</span>
+          <button type="button" className="mac-btn mac-btn-secondary mac-btn-sm" disabled={btnDisabled} onClick={() => trigger(true)}>
             同步最新配置
           </button>
         </div>
       )}
 
       {state.sourceStatus === 'missing' && state.nodeName && (
-        <div className="channel-notice-row muted">
+        <div className="mac-kernel-row muted">
           <span>原订阅已移除该线路，当前继续使用已保存的线路配置</span>
         </div>
       )}
 
       {state.sourceStatus === 'unknown' && state.sourceError && (
-        <div className="channel-notice-row muted">
+        <div className="mac-kernel-row muted">
           <span>订阅状态检查未完成：{state.sourceError}</span>
         </div>
       )}
 
       {pendingUpdate !== null && (
-        <div className="channel-notice-confirm">
-          <span>{pendingUpdate ? '同步最新线路配置' : '重新连接线路'}前，将先安全关闭当前运行中的 Claude，是否继续？</span>
-          <div className="channel-notice-confirm-btns">
-            <button type="button" className="btn-confirm-cancel" disabled={busy} onClick={() => setPendingUpdate(null)}>取消</button>
-            <button type="button" className="btn-confirm-danger" disabled={busy} onClick={() => void execute(pendingUpdate)}>确认继续</button>
-          </div>
-        </div>
+        <InlineConfirmBar
+          message={`${pendingUpdate ? '同步最新线路配置' : '重新连接线路'}前，将先安全关闭当前运行中的 Claude，是否继续？`}
+          confirmLabel="确认继续"
+          disabled={busy}
+          onConfirm={() => void execute(pendingUpdate)}
+          onCancel={() => setPendingUpdate(null)}
+        />
       )}
     </div>
   );

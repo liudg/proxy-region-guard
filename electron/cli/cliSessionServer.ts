@@ -228,7 +228,7 @@ export class CliSessionServer {
     releaseClaim: () => void
   ): Promise<void> {
     if (socket.destroyed) return;
-    if (this.stopped) return void this.rejectAndCloseSocket(socket, '代理地区卫士已停止，已取消本次启动请求');
+    if (this.stopped) return void this.rejectAndCloseSocket(socket, 'AI 专线已停止，已取消本次启动请求');
 
     let parsed: unknown;
     try { parsed = JSON.parse(line); } catch { return void socket.destroy(); }
@@ -240,7 +240,7 @@ export class CliSessionServer {
       ctx.hasAttemptedAcquire = true;
       clearTimeout(ctx.unauthTimer);
 
-      if (!this.verifyToken(msg.token)) return void this.rejectAndCloseSocket(socket, 'CLI 会话鉴权令牌无效，请重试或重启代理地区卫士');
+      if (!this.verifyToken(msg.token)) return void this.rejectAndCloseSocket(socket, 'CLI 会话鉴权令牌无效，请重试或重启 AI 专线');
       const command = normalizeCliCommandName(typeof msg.command === 'string' ? msg.command : '');
       const isClaudeCmd = command === 'claude' || command.startsWith('claude-');
       const requestedChannel: PrivateChannelId = isClaudeCmd || msg.channel === 'claude' ? 'claude' : 'antigravity';
@@ -418,7 +418,7 @@ export class CliSessionServer {
   public stop(terminateStrictClaudeSync = true): void {
     if (this.stopped) return;
     this.stopped = true;
-    this.abortInFlightAcquires('代理地区卫士已停止');
+    this.abortInFlightAcquires('AI 专线已停止');
     if (this.endpointFilePath && fs.existsSync(this.endpointFilePath)) {
       try { fs.rmSync(this.endpointFilePath, { force: true }); } catch { /* ignore */ }
     }
@@ -427,7 +427,7 @@ export class CliSessionServer {
     const strictPids: number[] = [], expectedImageByPid = new Map<number, Set<string>>();
     for (const session of this.sessions.values()) {
       if (session.strict || session.channel === 'claude') {
-        this.sendJsonLine(session.socket, { type: 'kill', reason: '代理地区卫士已退出，同步关闭受保护的 Claude CLI 会话' });
+        this.sendJsonLine(session.socket, { type: 'kill', reason: 'AI 专线已退出，同步关闭受保护的 Claude CLI 会话' });
         if (session.childPid && session.childPid > 4) {
           strictPids.push(session.childPid);
           if (session.childImageNameLower) expectedImageByPid.set(session.childPid, new Set([session.childImageNameLower]));

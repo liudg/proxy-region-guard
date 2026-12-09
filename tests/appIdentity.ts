@@ -13,7 +13,7 @@ app.setPath('appData', root);
 
 const role = process.env.GUARD_IDENTITY_ROLE;
 if (role) {
-  app.setName(role === 'development' ? 'proxy-region-guard' : '代理地区卫士');
+  app.setName(role === 'development' ? 'proxy-region-guard' : 'AI 专线');
   app.setPath('userData', path.join(root, app.getName()));
   configureAppUserData();
   assert.equal(app.getPath('userData'), path.join(root, '代理地区卫士'));

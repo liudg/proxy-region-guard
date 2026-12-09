@@ -449,14 +449,14 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   private async acquireCliLeaseInternal(input: CliLeaseAcquireInput): Promise<CliLeaseAcquireDecision> {
     await this.waitForInFlightTermination(input.signal);
     if (input.signal?.aborted || this.ctx.isStopped() || !this.ctx.isStarted() || this.ctx.isPreparingForUpdate()) {
-      return { ok: false, error: '代理地区卫士正在停止、更新或尚未初始化完成' };
+      return { ok: false, error: 'AI 专线正在停止、更新或尚未初始化完成' };
     }
     const epochAtStart = this.routingEpoch, initialCfg = this.ctx.configStore.get();
-    if (!initialCfg.claudeCliEnabled) return { ok: false, error: '尚未开启「终端 claude 命令守护」，请先在代理地区卫士【Claude 守护】页开启该开关' };
+    if (!initialCfg.claudeCliEnabled) return { ok: false, error: '尚未开启「终端 claude 命令」保护，请先在 AI 专线「Claude」页开启该开关' };
     if (this.switchingCount > 0 || this.ctx.isSyncingLocale() || this.ctx.hasActiveApplicationChanges()) {
       return { ok: false, error: 'Claude 专属代理节点、配置或系统时区正在变更，请稍后重试' };
     }
-    if (!initialCfg.selectedClashNode) return { ok: false, error: '尚未选择 Claude 专属代理节点，请先在代理地区卫士中选择节点' };
+    if (!initialCfg.selectedClashNode) return { ok: false, error: '尚未选择 Claude 专属代理节点，请先在 AI 专线中选择线路' };
 
     const extSettingsErr = await validateClaudeCliExternalSettingsReadOnly(input, initialCfg.dedicatedProxyPort);
     if (extSettingsErr) {
@@ -467,7 +467,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
 
     const checkValid = (): string | null => {
       if (input.signal?.aborted) return '终端已取消启动请求';
-      if (this.ctx.isStopped() || !this.ctx.isStarted() || this.ctx.isPreparingForUpdate()) return '代理地区卫士正在停止或应用更新，已中止启动';
+      if (this.ctx.isStopped() || !this.ctx.isStarted() || this.ctx.isPreparingForUpdate()) return 'AI 专线正在停止或应用更新，已中止启动';
       if (this.routingEpoch !== epochAtStart || this.switchingCount > 0 || this.ctx.isSyncingLocale() || this.ctx.hasActiveApplicationChanges()) {
         return 'Claude 代理路由或系统时区在校验期间发生变更，已阻断启动，请重试';
       }

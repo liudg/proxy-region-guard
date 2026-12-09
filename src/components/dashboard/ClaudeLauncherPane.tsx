@@ -1,8 +1,8 @@
 import React from 'react';
-import { AlertTriangle, Clock, Globe, Monitor, Play, RefreshCw, RotateCcw, Square, Terminal } from 'lucide-react';
-import { getCountryNameZh } from '../../shared/countries';
+import { ChevronRight, Clock, RefreshCw } from 'lucide-react';
+import { getCountryNameZh, inferNodeCountryCode } from '../../shared/countries';
 import { AppStateSnapshot } from '../../shared/types';
-import { ClashNodeSelector } from '../ClashNodeSelector';
+import { ClaudeBrandIcon } from '../BrandIcons';
 import { CountryFlag } from '../CountryFlag';
 import { PrivateKernelStatus } from '../PrivateKernelStatus';
 import { FeedbackMessage, humanizeClaudeLineIssue } from './dashboardTypes';
@@ -15,15 +15,13 @@ export interface ClaudeLauncherPaneProps {
   isRefreshingCli: boolean;
   isUpdatingCli: boolean;
   isActionBusy: boolean;
-  isAlreadyChinaDefaultLocale: boolean;
   claudeVerificationError: string | null;
   claudeFallbackDetectedCode: string | null;
   claudeFeedback: FeedbackMessage | null;
   onState: (next: AppStateSnapshot) => void;
-  onSelectNode: (node: string | null, profileUid: string | null) => void;
+  onOpenNodePicker: () => void;
   onProbeNode: () => void;
   onSyncLocaleFromClaude: () => void;
-  onClickRestoreChinaLocale: () => void;
   onLaunchClaude: () => void;
   onTerminateClaude: () => void;
   onRefreshCliState: () => void;
@@ -33,8 +31,8 @@ export interface ClaudeLauncherPaneProps {
 
 export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
   state, isSwitchingNode, isLaunchingClaude, isRefreshingCli, isUpdatingCli,
-  isActionBusy, isAlreadyChinaDefaultLocale, claudeVerificationError, claudeFallbackDetectedCode,
-  claudeFeedback, onState, onSelectNode, onProbeNode, onSyncLocaleFromClaude, onClickRestoreChinaLocale,
+  isActionBusy, claudeVerificationError, claudeFallbackDetectedCode, claudeFeedback,
+  onState, onOpenNodePicker, onProbeNode, onSyncLocaleFromClaude,
   onLaunchClaude, onTerminateClaude, onRefreshCliState, onToggleClaudeCli, onOpenPathSettings,
 }) => {
   const { config, winLocale, isSyncingLocale, clashInfo, claudeState, cliState } = state;
@@ -43,7 +41,8 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
   const lineVerified = Boolean(claudeState.proxyCountryCode && config.selectedClashNode && !claudeVerificationError && !unexpectedIpv6);
   const needsTimezoneAlign = Boolean(lineVerified && (!claudeState.winRegionMatched || !claudeState.winTimeZoneMatched));
   const isProbingInitial = Boolean(config.selectedClashNode && (claudeState.isProbingNode || isSwitchingNode) && !claudeState.nodeProbe && !claudeState.nodeProbeError);
-  const isStageReadyOrRunning = Boolean(claudeState.envReady || claudeState.running || claudeState.verificationFailure);
+  const desktopInstalled = Boolean(claudeState.detectedExePath || claudeState.desktopRunning);
+  const nodeFlagCode = claudeState.proxyCountryCode || (config.selectedClashNode ? inferNodeCountryCode(config.selectedClashNode) : null);
 
   const detectedName = claudeState.proxyCountryName || (claudeFallbackDetectedCode ? getCountryNameZh(claudeFallbackDetectedCode) : null);
   const lineIssueText = humanizeClaudeLineIssue({
@@ -53,255 +52,227 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
     unexpectedIpv6,
   });
 
-  const desktopInstalled = Boolean(claudeState.detectedExePath || claudeState.desktopRunning);
+  // Compute unified Pattern 1 Hero status & right-aligned Apple action controls
+  let tone: 'idle' | 'ok' | 'warn' | 'err' | 'checking' = 'idle';
+  let statusTitle = '未选择线路';
+  let statusSub = '请先选择一条海外线路';
+  let heroAction: React.ReactNode = null;
 
-  return (
-    <div className="stage-pane">
-      <div className="stage-header">
-        <div>
-          <h2 className="stage-title">Claude 桌面版与终端</h2>
-          <p className="stage-subtitle">绑定专属海外线路并保持电脑时区一致，防止跨区风控封号。</p>
-        </div>
+  if (!config.selectedClashNode) {
+    tone = 'idle';
+    statusTitle = '未选择线路';
+    statusSub = '选择美国、日本、新加坡或英国线路后自动对齐时区';
+    heroAction = (
+      <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingNode} onClick={onOpenNodePicker}>
+        选择线路
+      </button>
+    );
+  } else if (claudeState.verificationFailure) {
+    tone = 'warn';
+    statusTitle = '线路短暂波动';
+    statusSub = '后台每 5 秒自动复核 · 当前 Claude 会话已保留';
+    heroAction = (
+      <div className="mac-action-pair">
+        <button type="button" className="mac-btn mac-btn-secondary" disabled={claudeState.isProbingNode || isSwitchingNode} onClick={onProbeNode}>
+          {claudeState.isProbingNode ? '检测中…' : '立即重测'}
+        </button>
+        {claudeState.running && (
+          <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminateClaude}>停止</button>
+        )}
       </div>
+    );
+  } else if (isProbingInitial) {
+    tone = 'checking';
+    statusTitle = '正在检测线路…';
+    statusSub = '核验线路连通性与所在地区';
+  } else if (needsTimezoneAlign) {
+    tone = 'warn';
+    statusTitle = `需对齐至${claudeState.proxyCountryName || '目标'}时区`;
+    statusSub = `当前为${winLocale.regionName || '本地'}（${winLocale.timeZoneDisplayName}），对齐后即可启动`;
+    heroAction = (
+      <button type="button" className="mac-btn mac-btn-primary" disabled={isSyncingLocale || isActionBusy} onClick={onSyncLocaleFromClaude}>
+        {isSyncingLocale ? '对齐中…' : '对齐时区'}
+      </button>
+    );
+  } else if (!claudeState.envReady && !claudeState.running) {
+    tone = 'err';
+    statusTitle = '当前线路暂不可用';
+    statusSub = lineIssueText;
+    heroAction = (
+      <button type="button" className="mac-btn mac-btn-primary" disabled={isSwitchingNode} onClick={onOpenNodePicker}>
+        更换线路
+      </button>
+    );
+  } else {
+    tone = 'ok';
+    const latencySuffix = claudeState.nodeProbe ? ` · ${claudeState.nodeProbe.latencyMs} ms` : '';
+    statusTitle = `${claudeState.proxyCountryName || '海外'}${claudeState.running ? '保护运行中' : '环境已就绪'}`;
+    statusSub = `时区已对齐${latencySuffix}`;
 
-      <ClashPrerequisiteNotices clashInfo={clashInfo} hasSelectedNode={Boolean(config.selectedClashNode)} />
-      <FeedbackBanner feedback={claudeFeedback} />
-
-      {/* Stage 1: First-time / Unconfigured -> Calm Step 1 Card, Zero Red Errors */}
-      {!config.selectedClashNode ? (
-        <section className="step-guide-card">
-          <div className="step-kicker">第 1 步（共 2 步）</div>
-          <h3 className="step-heading">为 Claude 选择一条专用海外线路</h3>
-          <p className="step-desc">建议选择美国、日本、新加坡或英国等稳定地区；选好后下一步将引导一键对齐电脑时区。</p>
-          <ClashNodeSelector
-            appLabel="Claude"
-            appMode="claude"
-            placeholder="选择 Claude 使用的海外线路..."
-            clashInfo={clashInfo}
-            selectedNode={config.selectedClashNode}
-            selectedProfileUid={config.selectedClashProfileUid}
-            selectedProfileName={config.selectedClashProfileName}
-            boundProfileUid={state.privateChannels.claude.profileUid}
-            boundProfileName={state.privateChannels.claude.profileName}
-            isSwitching={isSwitchingNode}
-            onSelectNode={onSelectNode}
-          />
-        </section>
-      ) : !isStageReadyOrRunning ? (
-        /* Stage 2: Node selected, checking or waiting for 1-click Timezone alignment */
-        <div className="stage-stack">
-          <section className="panel-card compact-card">
-            <div className="line-picker-label-row">
-              <span className="line-picker-label">已选海外线路</span>
-              <button type="button" className="btn-refresh btn-refresh-compact" disabled={claudeState.isProbingNode || isSwitchingNode} onClick={onProbeNode}>
-                <RefreshCw className={claudeState.isProbingNode ? 'spin' : ''} size={12} />
-                <span>{claudeState.isProbingNode ? '检测中...' : '重新检测'}</span>
-              </button>
-            </div>
-            <ClashNodeSelector
-              appLabel="Claude"
-              appMode="claude"
-              clashInfo={clashInfo}
-              selectedNode={config.selectedClashNode}
-              selectedProfileUid={config.selectedClashProfileUid}
-              selectedProfileName={config.selectedClashProfileName}
-              boundProfileUid={state.privateChannels.claude.profileUid}
-              boundProfileName={state.privateChannels.claude.profileName}
-              isSwitching={isSwitchingNode}
-              onSelectNode={onSelectNode}
-            />
-            <PrivateKernelStatus channel="claude" state={state.privateChannels.claude} hasActiveSessions={claudeState.running || claudeState.authorizedSession} onState={onState} />
-          </section>
-
-          {isProbingInitial ? (
-            <section className="step-guide-card checking-tone">
-              <div className="checking-inline-row">
-                <RefreshCw size={17} className="spin" />
-                <div>
-                  <h3 className="step-heading">正在检测线路连通性与所在地区...</h3>
-                  <p className="step-desc">确认线路可用后将自动提示下一步操作。</p>
-                </div>
-              </div>
-            </section>
-          ) : needsTimezoneAlign ? (
-            <section className="step-guide-card primary-tone">
-              <div className="step-kicker">第 2 步 · 还差最后一步</div>
-              <h3 className="step-heading">将电脑时区对齐到{claudeState.proxyCountryName}</h3>
-              <p className="step-desc">
-                当前电脑为{winLocale.regionName || '本地'}（{winLocale.timeZoneDisplayName}），对齐后即可解锁安全使用；用完随时可一键切回北京时间。
-              </p>
-              <button
-                type="button"
-                className="btn-primary-full"
-                disabled={isSyncingLocale || isActionBusy}
-                onClick={onSyncLocaleFromClaude}
-              >
-                <Globe className={isSyncingLocale ? 'spin' : ''} size={15} />
-                <span>{isSyncingLocale ? '正在对齐电脑时区...' : `一键对齐电脑时区至${claudeState.proxyCountryName}`}</span>
-              </button>
-            </section>
-          ) : (
-            <section className="step-guide-card warn-tone">
-              <div className="warn-inline-row">
-                <AlertTriangle size={17} className="warn-icon" />
-                <div className="warn-copy">
-                  <h3 className="step-heading">当前线路暂不可用于 Claude</h3>
-                  <p className="step-desc">{lineIssueText}</p>
-                </div>
-              </div>
-            </section>
-          )}
+    if (desktopInstalled) {
+      heroAction = claudeState.desktopRunning ? (
+        <div className="mac-action-pair">
+          <button
+            type="button"
+            className="mac-btn mac-btn-secondary"
+            disabled={!claudeState.canLaunch || isLaunchingClaude || isSwitchingNode}
+            onClick={onLaunchClaude}
+          >
+            {isLaunchingClaude ? '打开中…' : '打开'}
+          </button>
+          <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminateClaude}>停止</button>
         </div>
       ) : (
-        /* Stage 3: Ready or Running -> Calm Green Status + Clean Installed Launchers */
-        <div className="stage-stack">
-          {claudeState.verificationFailure ? (
-            <section className="ready-banner-card warn-banner">
-              <div className="ready-banner-left">
-                <Clock size={18} className="warn-icon" />
-                <div>
-                  <strong className="ready-banner-title">线路短暂波动，后台正每 5 秒自动重连</strong>
-                  <p className="ready-banner-sub">当前正在使用的 Claude 会话已保留，无需手动关闭</p>
-                </div>
-              </div>
-              <button type="button" className="btn-refresh btn-refresh-compact" disabled={claudeState.isProbingNode || isSwitchingNode} onClick={onProbeNode}>
-                <RefreshCw className={claudeState.isProbingNode ? 'spin' : ''} size={12} />
-                <span>立即重测</span>
-              </button>
-            </section>
-          ) : (
-            <section className={`ready-banner-card ${claudeState.running ? 'active-running' : ''}`}>
-              <div className="ready-banner-left">
+        <button
+          type="button"
+          className="mac-btn mac-btn-primary"
+          disabled={!claudeState.canLaunch || isLaunchingClaude || isSwitchingNode}
+          onClick={onLaunchClaude}
+        >
+          {isLaunchingClaude ? '启动中…' : '启动'}
+        </button>
+      );
+    } else if (claudeState.cliSessionCount > 0) {
+      heroAction = (
+        <button type="button" className="mac-btn mac-btn-danger-soft" onClick={onTerminateClaude}>停止终端</button>
+      );
+    } else {
+      heroAction = <span className="mac-muted-label">仅终端可用</span>;
+    }
+  }
+
+  return (
+    <div className="mac-pane">
+      <ClashPrerequisiteNotices clashInfo={clashInfo} hasSelectedNode={Boolean(config.selectedClashNode)} />
+      {claudeFeedback && !claudeFeedback.ok && <FeedbackBanner feedback={claudeFeedback} />}
+
+      {/* Group 1: Status & Primary Action */}
+      <section className="mac-group">
+        <div className="mac-row mac-hero-row">
+          <div className="mac-hero-left">
+            <div className={`mac-hero-badge tone-${tone}`}>
+              {claudeState.verificationFailure ? (
+                <Clock size={18} />
+              ) : isProbingInitial ? (
+                <RefreshCw size={17} className="spin" />
+              ) : claudeState.proxyCountryCode ? (
                 <CountryFlag code={claudeState.proxyCountryCode} size="md" />
-                <div className="ready-banner-copy">
-                  <div className="ready-title-line">
-                    <strong className="ready-banner-title">
-                      {claudeState.proxyCountryName || '海外'}{claudeState.running ? '保护运行中' : '环境已就绪'}
-                    </strong>
-                    {claudeState.nodeProbe && <span className="latency-tag">{claudeState.nodeProbe.latencyMs} ms</span>}
-                  </div>
-                  <p className="ready-banner-sub">线路连通正常 · 电脑时区已对齐</p>
-                </div>
+              ) : (
+                <ClaudeBrandIcon size={20} />
+              )}
+            </div>
+            <div className="mac-hero-copy">
+              <div className="mac-hero-title-line">
+                <span className="mac-hero-title">{statusTitle}</span>
+                <span className={`status-dot ${tone}`} />
               </div>
-              <button type="button" className="btn-refresh btn-refresh-compact" disabled={claudeState.isProbingNode || isSwitchingNode} onClick={onProbeNode} title="重新检测线路状态">
-                <RefreshCw className={claudeState.isProbingNode ? 'spin' : ''} size={12} />
-                <span>{claudeState.isProbingNode ? '检测中' : '重测'}</span>
-              </button>
-            </section>
-          )}
-
-          <div className="compact-selector-block">
-            <ClashNodeSelector
-              appLabel="Claude"
-              appMode="claude"
-              clashInfo={clashInfo}
-              selectedNode={config.selectedClashNode}
-              selectedProfileUid={config.selectedClashProfileUid}
-              selectedProfileName={config.selectedClashProfileName}
-              boundProfileUid={state.privateChannels.claude.profileUid}
-              boundProfileName={state.privateChannels.claude.profileName}
-              isSwitching={isSwitchingNode}
-              onSelectNode={onSelectNode}
-            />
-            <PrivateKernelStatus channel="claude" state={state.privateChannels.claude} hasActiveSessions={claudeState.running || claudeState.authorizedSession} onState={onState} />
+              <div className="mac-hero-sub tnum">{statusSub}</div>
+            </div>
           </div>
+          {heroAction && <div className="mac-hero-action">{heroAction}</div>}
+        </div>
+      </section>
 
-          <section className="tool-rows-card">
-            {desktopInstalled && (
-              <div className="tool-row">
-                <div className="tool-row-meta">
-                  <div className="entry-title-line">
-                    <Monitor size={15} className="entry-icon" />
-                    <strong>Claude 桌面版</strong>
-                    {claudeState.desktopRunning && <span className="mini-badge connected">运行中</span>}
-                  </div>
-                  <p>{claudeState.desktopRunning ? '网络异常波动时将自动暂停保护账号' : '点击从受保护环境启动桌面客户端'}</p>
-                </div>
-                <div className="tool-row-actions">
+      {/* Group 2: Line & Terminal Controls */}
+      <div className="mac-section">
+        <div className="mac-section-label">线路与终端</div>
+        <section className="mac-group">
+          <div
+            className="mac-row clickable"
+            role="button"
+            tabIndex={0}
+            onClick={onOpenNodePicker}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpenNodePicker(); } }}
+          >
+            <span className="mac-row-label mac-row-key">专属线路</span>
+            <div className="mac-line-value">
+              {config.selectedClashNode ? (
+                <>
+                  {nodeFlagCode && <CountryFlag code={nodeFlagCode} size="sm" />}
+                  <span className="mac-line-name ellipsis" title={config.selectedClashNode}>{config.selectedClashNode}</span>
                   <button
                     type="button"
-                    className={`btn-entry-launch ${claudeState.canLaunch ? 'ready' : 'disabled'}`}
-                    disabled={!claudeState.canLaunch || isLaunchingClaude || isSwitchingNode}
-                    onClick={onLaunchClaude}
+                    className="mac-btn-icon mac-btn-icon-sm"
+                    disabled={claudeState.isProbingNode || isSwitchingNode}
+                    title="重新检测线路"
+                    onClick={(e) => { e.stopPropagation(); onProbeNode(); }}
                   >
-                    {isLaunchingClaude ? (
-                      <><RefreshCw className="spin" size={13} /><span>启动中...</span></>
-                    ) : (
-                      <><Play size={13} /><span>{claudeState.desktopRunning ? '重新唤起' : '启动'}</span></>
-                    )}
+                    <RefreshCw size={12} className={claudeState.isProbingNode ? 'spin' : ''} />
                   </button>
-                  {claudeState.desktopRunning && (
-                    <button type="button" className="btn-inline-danger" onClick={onTerminateClaude} title="关闭当前运行中的 Claude">
-                      <Square size={12} /><span>停止</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+                </>
+              ) : (
+                <span className="mac-link-text">选择线路</span>
+              )}
+              <ChevronRight size={14} className="mac-chevron" />
+            </div>
+          </div>
 
-            <div className="tool-row">
-              <div className="tool-row-meta">
-                <div className="entry-title-line">
-                  <Terminal size={15} className="entry-icon" />
-                  <strong>终端</strong>
-                  <code className="cli-cmd-pill">claude</code>
-                  <strong>命令</strong>
-                  {claudeState.cliSessionCount > 0 && <span className="mini-badge connected">{claudeState.cliSessionCount} 个终端在用</span>}
-                  {config.claudeCliEnabled && <CliStatusBadge item={claudeCliInfo} />}
-                  {config.claudeCliEnabled && claudeCliInfo.shadowedByPath && (
-                    <button type="button" className="btn-icon-tiny" disabled={isRefreshingCli || isUpdatingCli} onClick={onRefreshCliState} title="重新检测命令优先级">
-                      <RefreshCw className={isRefreshingCli || isUpdatingCli ? 'spin' : ''} size={11} />
-                    </button>
-                  )}
-                </div>
-                <p>
-                  {config.claudeCliEnabled && claudeCliInfo.shadowedByPath
-                    ? '被系统其他路径遮挡，请以管理员身份重新运行卫士以自动修复'
-                    : config.claudeCliEnabled
-                    ? '直接在终端输入 claude 即可受保护运行'
-                    : '开启后保护终端内的 Claude Code 命令'}
-                </p>
-                {config.claudeCliEnabled && cliState.pathSyncError && <small className="cli-path-err">{cliState.pathSyncError}</small>}
-              </div>
-              <div className="tool-row-actions">
-                {!claudeState.desktopRunning && claudeState.cliSessionCount > 0 && (
-                  <button type="button" className="btn-inline-danger" onClick={onTerminateClaude}>
-                    <Square size={12} /><span>停止会话</span>
+          <div className="mac-row">
+            <div className="mac-row-copy">
+              <div className="mac-row-label-line">
+                <span className="mac-row-label">
+                  终端 <code className="mac-cmd-inline">claude</code> 命令
+                </span>
+                {claudeState.cliSessionCount > 0 && (
+                  <span className="mac-green-count">{claudeState.cliSessionCount} 个在用</span>
+                )}
+                {config.claudeCliEnabled && <CliStatusBadge item={claudeCliInfo} />}
+                {config.claudeCliEnabled && claudeCliInfo.shadowedByPath && (
+                  <button
+                    type="button"
+                    className="mac-btn-icon mac-btn-icon-sm"
+                    disabled={isRefreshingCli || isUpdatingCli}
+                    onClick={onRefreshCliState}
+                    title="重新检测命令优先级"
+                  >
+                    <RefreshCw size={11} className={isRefreshingCli || isUpdatingCli ? 'spin' : ''} />
                   </button>
                 )}
-                <input
-                  type="checkbox"
-                  className="toggle-switch"
-                  disabled={isUpdatingCli}
-                  checked={config.claudeCliEnabled}
-                  onChange={(e) => onToggleClaudeCli(e.target.checked)}
-                />
               </div>
+              <div className="mac-row-sub">
+                {config.claudeCliEnabled && claudeCliInfo.shadowedByPath
+                  ? '被系统其他路径遮挡，请以管理员身份运行 AI 专线以自动修复'
+                  : config.claudeCliEnabled
+                  ? '新开终端输入 claude 自动受保护运行'
+                  : '开启后保护终端内的 Claude Code 命令'}
+              </div>
+              {config.claudeCliEnabled && cliState.pathSyncError && (
+                <div className="mac-row-err">{cliState.pathSyncError}</div>
+              )}
             </div>
-          </section>
-
-          <div className="stage-footer-bar">
-            {!desktopInstalled ? (
-              <span className="uninstalled-note">
-                未检测到安装 Claude 桌面版（仅用终端命令无需安装） ·{' '}
-                <button type="button" className="inline-text-btn" onClick={onOpenPathSettings}>手动指定位置</button>
-              </span>
-            ) : <span />}
-
-            {!isAlreadyChinaDefaultLocale && (
-              <button
-                type="button"
-                className="inline-restore-link"
-                disabled={isSyncingLocale || isActionBusy}
-                onClick={onClickRestoreChinaLocale}
-              >
-                <RotateCcw size={12} />
-                <span>{claudeState.running ? '用完了？停止 Claude 并切回北京时间' : '切回北京时间'}</span>
-              </button>
-            )}
+            <div className="mac-row-right">
+              {!claudeState.desktopRunning && claudeState.cliSessionCount > 0 && (
+                <button type="button" className="mac-btn mac-btn-danger-soft mac-btn-sm" onClick={onTerminateClaude}>停止会话</button>
+              )}
+              <input
+                type="checkbox"
+                className="mac-switch"
+                disabled={isUpdatingCli}
+                checked={config.claudeCliEnabled}
+                onChange={(e) => onToggleClaudeCli(e.target.checked)}
+              />
+            </div>
           </div>
+        </section>
+
+        <PrivateKernelStatus
+          channel="claude"
+          state={state.privateChannels.claude}
+          hasActiveSessions={claudeState.running || claudeState.authorizedSession}
+          onState={onState}
+        />
+
+        <div className="mac-footnote">
+          {!desktopInstalled ? (
+            <>
+              未检测到本机安装 Claude 桌面版（仅使用终端命令无需安装）。
+              <button type="button" className="mac-link-btn" onClick={onOpenPathSettings}>手动指定位置…</button>
+            </>
+          ) : (
+            '切换线路或切回北京时间前，AI 专线会先安全关闭运行中的 Claude。'
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 };

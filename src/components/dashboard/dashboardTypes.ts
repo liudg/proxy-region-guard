@@ -1,4 +1,4 @@
-export type ActiveTab = 'claude' | 'antigravity' | 'cli' | 'settings';
+export type ActiveTab = 'claude' | 'antigravity' | 'settings';
 export type SettingsSubTab = 'general' | 'claude' | 'paths' | 'logs';
 export type FeedbackScope = 'ag' | 'claude' | 'global' | 'update';
 export interface FeedbackMessage { ok: boolean; text: string; }
@@ -43,21 +43,21 @@ export function humanizeClaudeLineIssue(options: {
 }): string {
   const { rawError, detectedCode, detectedName, unexpectedIpv6 } = options;
   if (unexpectedIpv6) {
-    return '该线路当前返回了 IPv6 网络地址，建议更换其他稳定线路，或在设置中关闭“仅使用 IPv4 网络连接”。';
+    return '当前返回了 IPv6 地址，建议更换线路或在保护规则中关闭“仅使用 IPv4 连接”';
   }
   if (detectedCode && CLAUDE_UNSUPPORTED_CODES.has(detectedCode.toUpperCase())) {
-    return `Claude 官方暂不支持${detectedName || detectedCode}地区，请更换为美国、日本、新加坡或英国等线路。`;
+    return `Claude 暂不支持${detectedName || detectedCode}地区，请更换美国、日本、新加坡或英国线路`;
   }
   const msg = (rawError || '').trim();
-  if (!msg) return '当前线路暂时无法通过连通性检查，请点击重测或更换其他线路。';
+  if (!msg) return '线路连通性检查未通过，请点击重测或更换其他线路';
   if (msg.includes('不一致') || msg.includes('分流')) {
-    return '该线路访问 Claude 时的实际地区与线路所在国不一致，请更换一条不带特殊分流的稳定线路。';
+    return '访问 Claude 的实际地区与线路所在国不一致，请更换无特殊分流的稳定线路';
   }
   if (msg.includes('超时') || msg.includes('不可达') || msg.includes('ECONN') || msg.includes('socket') || msg.includes('连接')) {
-    return '无法通过当前线路连接网络，请检查 Clash Verge 订阅可用性或更换其他线路。';
+    return '无法通过当前线路连接网络，请检查 Clash Verge 订阅或更换线路';
   }
   if (msg.includes('尚未获取') || msg.includes('未完成')) {
-    return '线路地区核验尚未完成，请点击右侧“重新检测”或更换其他线路。';
+    return '线路地区核验尚未完成，请点击重测或更换其他线路';
   }
   return msg;
 }

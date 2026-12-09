@@ -75,7 +75,7 @@ async function stampExeResourcesWithRetry(destExe, icoPath, winNumericVersion, p
     try {
       await rcedit(destExe, {
         icon: icoPath, 'requested-execution-level': 'requireAdministrator',
-        'version-string': { ProductName: '代理地区卫士', FileDescription: '代理地区卫士 - 代理 IP 地区变更检测工具', CompanyName: 'Proxy Region Guard', InternalName: 'ProxyRegionGuard', OriginalFilename: '代理地区卫士.exe' },
+        'version-string': { ProductName: 'AI 专线', FileDescription: 'AI 专线 - Claude 与 Antigravity 专属线路与区域管理', CompanyName: 'AI Lane', InternalName: 'ProxyRegionGuard', OriginalFilename: 'AI 专线.exe' },
         'file-version': winNumericVersion, 'product-version': productVersion,
       });
       return;
@@ -129,7 +129,7 @@ async function stopGuardInDirectory(appOutDir, destExe) {
     } catch { /* verify lock below */ }
     for (let i = 0; i < 12; i++) { if (!isFileLocked(destExe)) return; await sleep(200); }
   }
-  if (isFileLocked(destExe)) throw new Error(`无法释放原目录中的「${destExe}」文件占用，请先在托盘退出代理地区卫士后重试。`);
+  if (isFileLocked(destExe)) throw new Error(`无法释放原目录中的「${destExe}」文件占用，请先在托盘退出 AI 专线后重试。`);
 }
 
 async function renameWithRetry(src, dest, max = 10, delayMs = 200) {
@@ -198,15 +198,15 @@ async function main() {
     ]);
 
     console.log('2/7 正在暂存区组装 Windows x64 正式发布目录...');
-    const stagedAppDir = path.join(buildStagingRoot, '代理地区卫士-win32-x64');
+    const stagedAppDir = path.join(buildStagingRoot, 'AI 专线-win32-x64');
     copyDirFiltered(electronDistDir, stagedAppDir);
 
     console.log('3/7 正在打包应用核心代码 (app.asar) 与离线 GeoIP 数据库...');
     const stageAsarSrcDir = path.join(buildStagingRoot, '.stage-app');
     fs.mkdirSync(path.join(stageAsarSrcDir, 'dist-electron'), { recursive: true });
     fs.writeFileSync(path.join(stageAsarSrcDir, 'package.json'), JSON.stringify({
-      name: rootPkg.name || 'proxy-region-guard', productName: '代理地区卫士', version: appVersion,
-      description: rootPkg.description || 'Windows 代理 IP 地区变更实时检测与强提醒工具', main: 'dist-electron/main.js',
+      name: rootPkg.name || 'proxy-region-guard', productName: 'AI 专线', version: appVersion,
+      description: rootPkg.description || 'AI 专线 - Claude 与 Antigravity 专属线路与区域管理', main: 'dist-electron/main.js',
     }, null, 2), 'utf-8');
 
     const shimSrc = path.join(rootDir, 'dist-electron', 'guard-cli-shim.exe');
@@ -238,7 +238,7 @@ async function main() {
     fs.writeFileSync(path.join(targetResourcesDir, 'shell-meta.json'), JSON.stringify({ shellVersion: appVersion, electronVersion }, null, 2), 'utf-8');
 
     console.log('4/7 正在写入可执行文件名称与图标元数据...');
-    const stagedDestExe = path.join(stagedAppDir, '代理地区卫士.exe');
+    const stagedDestExe = path.join(stagedAppDir, 'AI 专线.exe');
     fs.renameSync(path.join(stagedAppDir, 'electron.exe'), stagedDestExe);
     await stampExeResourcesWithRetry(stagedDestExe, icoPath, windowsNumericVersion, appVersion);
 
@@ -283,7 +283,7 @@ async function main() {
     const stagedLatestPath = path.join(buildStagingRoot, 'latest.json');
     fs.writeFileSync(stagedLatestPath, JSON.stringify({ ...unsignedManifest, signature }, null, 2) + '\n', 'utf-8');
 
-    const appOutDir = path.join(releaseRoot, '代理地区卫士-win32-x64'), destExe = path.join(appOutDir, '代理地区卫士.exe');
+    const appOutDir = path.join(releaseRoot, 'AI 专线-win32-x64'), destExe = path.join(appOutDir, 'AI 专线.exe');
     console.log('7/7 正在原地原子切换正式发布目录并清理旧产物...');
     const wasGuardRunning = isFileLocked(destExe) || findPidsInDirectory(appOutDir).length > 0;
     if (wasGuardRunning) {
@@ -292,7 +292,7 @@ async function main() {
       await stopGuardInDirectory(appOutDir, destExe);
     }
 
-    const backupDir = path.join(releaseRoot, `代理地区卫士-win32-x64.old-${process.pid}`);
+    const backupDir = path.join(releaseRoot, `AI 专线-win32-x64.old-${process.pid}`);
     fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     const hadExisting = fs.existsSync(appOutDir);
     if (hadExisting) await renameWithRetry(appOutDir, backupDir);
@@ -310,7 +310,7 @@ async function main() {
     fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 
     if (!outDirArg) {
-      const keep = new Set(['代理地区卫士-win32-x64', zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot)]);
+      const keep = new Set(['AI 专线-win32-x64', zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot)]);
       if (resolvedNotesFile && path.dirname(resolvedNotesFile).toLowerCase() === releaseRoot.toLowerCase()) keep.add(path.basename(resolvedNotesFile));
       for (const entry of fs.readdirSync(releaseRoot)) {
         if (!keep.has(entry)) fs.rmSync(path.join(releaseRoot, entry), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -325,7 +325,7 @@ async function main() {
         });
         await sleep(600);
         relaunched = true;
-      } catch (e) { console.warn('⚠️ 自动重新拉起代理地区卫士失败:', e); }
+      } catch (e) { console.warn('⚠️ 自动重新拉起 AI 专线失败:', e); }
     }
 
     console.log(`\n✅ 正式发布包构建完成！\n   程序目录: ${appOutDir}${relaunched ? ' (已重开至托盘)' : ''}\n   全量包:   ${path.join(releaseRoot, zipName)} (${(zipStats.size / 1048576).toFixed(2)} MB)\n   热更包:   ${path.join(releaseRoot, asarGzName)} (${(asarStats.size / 1024).toFixed(1)} KB)\n   清单:     ${path.join(releaseRoot, 'latest.json')}`);

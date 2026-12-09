@@ -5,94 +5,36 @@ import { DEFAULT_CHINA_REGION_CODE, DEFAULT_CHINA_TIMEZONE_ID, isWindowsLocaleRe
 import { GuardCoordinator } from '../guard';
 import { applyAutoLaunchSetting, ConfigStore, isLaunchedFromAutoStart, shouldStartSilentlyInTray } from '../system';
 import { UpdaterService } from '../updater';
+import { TRAY_STATUS_ICON_B64, WINDOW_APP_ICON_64_B64 } from './appIconData';
 import { TrayHealthManager } from './trayHealth';
 import { MainWindowManager } from './windowManagers';
 
-interface RgbaColor { r: number; g: number; b: number; }
-
-const STATUS_PALETTE: Record<GuardStatus, { outer: RgbaColor; inner: RgbaColor }> = {
-  ok: { outer: { r: 16, g: 185, b: 129 }, inner: { r: 5, g: 150, b: 105 } },
-  mismatch: { outer: { r: 239, g: 68, b: 68 }, inner: { r: 220, g: 38, b: 38 } },
-  error: { outer: { r: 245, g: 158, b: 11 }, inner: { r: 220, g: 38, b: 38 } },
-  unset: { outer: { r: 59, g: 130, b: 246 }, inner: { r: 37, g: 99, b: 235 } },
-  checking: { outer: { r: 99, g: 102, b: 241 }, inner: { r: 79, g: 70, b: 229 } },
-};
-
 const STATUS_LABEL_MAP: Record<AppStateSnapshot['status'], string> = {
-  ok: '🟢 保护环境正常',
-  mismatch: '🟡 待对齐电脑时区或线路',
-  error: '🔴 线路连接异常',
-  unset: '🔵 待选择海外线路',
-  checking: '⏳ 正在检测线路...',
+  ok: '保护环境正常',
+  mismatch: '待对齐电脑时区或线路',
+  error: '线路连接异常',
+  unset: '待选择海外线路',
+  checking: '正在检测线路…',
 };
 
 const iconCache = new Map<string, NativeImage>();
-
-function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
-  const l2 = (x2 - x1) ** 2 + (y2 - y1) ** 2;
-  if (l2 === 0) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2));
-  return Math.hypot(px - (x1 + t * (x2 - x1)), py - (y1 + t * (y2 - y1)));
-}
-
-function smoothCoverage(dist: number, radius: number, feather: number): number {
-  return dist <= radius - feather ? 1 : dist >= radius + feather ? 0 : (radius + feather - dist) / (2 * feather);
-}
-
-function renderStatusBitmap(status: GuardStatus, size: number): Buffer {
-  const bitmap = Buffer.alloc(size * size * 4), { outer, inner } = STATUS_PALETTE[status];
-  const center = (size - 1) / 2, maxR = size * 0.45, ringR = size * 0.37;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const dx = x - center, dy = y - center, dist = Math.hypot(dx, dy);
-      if (dist > maxR + 0.8) continue;
-      const alpha = dist > maxR - 0.8 ? Math.max(0, Math.min(1, (maxR + 0.8 - dist) / 1.6)) : 1;
-      const bt = dist > ringR ? 0 : Math.min(1, dist / maxR) * 0.7;
-      let r = Math.round(outer.r + (inner.r - outer.r) * bt);
-      let g = Math.round(outer.g + (inner.g - outer.g) * bt);
-      let b = Math.round(outer.b + (inner.b - outer.b) * bt);
-      if (dy < 0 && dist < ringR) {
-        const gloss = Math.max(0, (-dy / ringR) * 0.18);
-        r = Math.min(255, Math.round(r + (255 - r) * gloss));
-        g = Math.min(255, Math.round(g + (255 - g) * gloss));
-        b = Math.min(255, Math.round(b + (255 - b) * gloss));
-      }
-      const nx = dx / (size * 0.5), ny = dy / (size * 0.5);
-      const cov = status === 'ok'
-        ? smoothCoverage(Math.min(distToSegment(nx, ny, -0.34, 0.03, -0.08, 0.29), distToSegment(nx, ny, -0.08, 0.29, 0.38, -0.24)), 0.125, 0.055)
-        : status === 'mismatch' || status === 'error'
-          ? smoothCoverage(Math.min(distToSegment(nx, ny, 0, -0.38, 0, 0.08), Math.hypot(nx, ny - 0.33) - 0.02), 0.125, 0.055)
-          : smoothCoverage(Math.hypot(nx, ny), 0.2, 0.055);
-      if (cov > 0) {
-        r = Math.round(r * (1 - cov) + 255 * cov);
-        g = Math.round(g * (1 - cov) + 255 * cov);
-        b = Math.round(b * (1 - cov) + 255 * cov);
-      }
-      const idx = (y * size + x) * 4, alphaByte = Math.round(alpha * 255);
-      bitmap[idx] = Math.round((b * alphaByte) / 255);
-      bitmap[idx + 1] = Math.round((g * alphaByte) / 255);
-      bitmap[idx + 2] = Math.round((r * alphaByte) / 255);
-      bitmap[idx + 3] = alphaByte;
-    }
-  }
-  return bitmap;
-}
 
 export function createStatusTrayIcon(status: GuardStatus): NativeImage {
   const key = `tray:${status}`, cached = iconCache.get(key);
   if (cached) return cached;
   const img = nativeImage.createEmpty();
+  const frames = TRAY_STATUS_ICON_B64[status] ?? TRAY_STATUS_ICON_B64.unset;
   for (const [scaleFactor, size] of [[1.0, 16], [1.5, 24], [2.0, 32]] as const) {
-    img.addRepresentation({ scaleFactor, width: size, height: size, buffer: renderStatusBitmap(status, size) });
+    img.addRepresentation({ scaleFactor, width: size, height: size, buffer: Buffer.from(frames[size], 'base64') });
   }
   iconCache.set(key, img);
   return img;
 }
 
-export function createWindowAppIcon(status: GuardStatus): NativeImage {
-  const key = `win:${status}`, cached = iconCache.get(key);
+export function createWindowAppIcon(_status?: GuardStatus): NativeImage {
+  const key = 'win:brand', cached = iconCache.get(key);
   if (cached) return cached;
-  const img = nativeImage.createFromBitmap(renderStatusBitmap(status, 64), { width: 64, height: 64 });
+  const img = nativeImage.createFromBuffer(Buffer.from(WINDOW_APP_ICON_64_B64, 'base64'));
   iconCache.set(key, img);
   return img;
 }
@@ -111,14 +53,14 @@ export class TrayController {
   private lastTrayMenuSignature = '';
   private lastAppliedStatus: GuardStatus | null = null;
   private lastAppliedTooltip = '';
-  private latestTrayTooltip = '代理地区卫士 · 正在启动...';
+  private latestTrayTooltip = 'AI 专线 · 正在启动…';
 
   constructor(private readonly deps: TrayControllerDeps) {}
 
   public setup(): void {
     this.tray = new Tray(createStatusTrayIcon('checking'));
     this.lastAppliedStatus = 'checking';
-    this.latestTrayTooltip = '代理地区卫士 · 正在启动...';
+    this.latestTrayTooltip = 'AI 专线 · 正在启动…';
     this.lastAppliedTooltip = this.latestTrayTooltip;
     this.tray.setToolTip(this.latestTrayTooltip);
     this.tray.on('click', () => (this.deps.mainWindows.isFocusedVisible() ? this.deps.mainWindows.hideToTray() : this.deps.mainWindows.showMainWindow()));
@@ -192,7 +134,7 @@ export class TrayController {
       : '';
 
     const tooltip = [
-      `代理地区卫士 · ${STATUS_LABEL_MAP[state.status]}`,
+      `AI 专线 · ${STATUS_LABEL_MAP[state.status]}`,
       updateTooltipText,
       claudeText,
       otherText,
@@ -230,7 +172,7 @@ export class TrayController {
       : `检查软件更新 (v${upd.currentVersion})`;
 
     this.tray.setContextMenu(Menu.buildFromTemplate([
-      { label: `代理地区卫士 · ${STATUS_LABEL_MAP[state.status]}`, enabled: false },
+      { label: `AI 专线 · ${STATUS_LABEL_MAP[state.status]}`, enabled: false },
       { label: tzText, enabled: false },
       { type: 'separator' },
       {
@@ -311,7 +253,7 @@ export class TrayController {
       },
       { label: '打开主窗口', click: () => mainWindows.showMainWindow() },
       { type: 'separator' },
-      { label: '退出卫士', click: () => app.quit() },
+      { label: '退出 AI 专线', click: () => app.quit() },
     ]));
   }
 }

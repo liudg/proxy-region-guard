@@ -320,7 +320,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   public async syncCliShimsFromConfig(cfg: AppConfig = this.configStore.get()): Promise<void> {
     const res = await this.cliShims.sync({
       claudeCliEnabled: cfg.claudeCliEnabled, claudeDedicatedPort: cfg.dedicatedProxyPort,
-      customClaudeDesktopExePath: cfg.claudeExePath, dedicatedCliCommands: cfg.dedicatedCliCommands,
+      customClaudeDesktopExePath: cfg.claudeExePath, antigravityCliEnabled: cfg.antigravityCliEnabled,
       antigravityDedicatedPort: cfg.antigravityDedicatedPort,
     });
     if (res.pathSyncError) this.logs.add('warn', res.pathSyncError);
@@ -581,7 +581,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
         previous.claudeExePath !== requested.claudeExePath ||
         previous.dedicatedProxyPort !== requested.dedicatedProxyPort ||
         previous.antigravityDedicatedPort !== requested.antigravityDedicatedPort ||
-        previous.dedicatedCliCommands.join(',') !== requested.dedicatedCliCommands.join(',');
+        previous.antigravityCliEnabled !== requested.antigravityCliEnabled;
 
       if (needsClaudeChannelRebuild) {
         if (claudeIpv4Changed && !claudeNodeOrPortChanged && !options?.confirmTerminateClaude) {
@@ -648,9 +648,10 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
       if (cliShimInputsChanged && this.started) {
         await this.syncCliShimsFromConfig(next);
         if (previous.claudeCliEnabled !== next.claudeCliEnabled) {
-          this.logs.add('info', next.claudeCliEnabled ? '已开启终端 claude 命令守护（启动前自动执行三重校验，违规或退出即熔断）' : '已关闭终端 claude 命令守护并移除命令垫片');
-        } else if (previous.dedicatedCliCommands.join(',') !== next.dedicatedCliCommands.join(',')) {
-          this.logs.add('info', next.dedicatedCliCommands.length > 0 ? `已更新专属代理 CLI 接管列表：${next.dedicatedCliCommands.join(', ')}` : '已清空专属代理 CLI 接管列表');
+          this.logs.add('info', next.claudeCliEnabled ? '已开启终端 claude 命令保护（启动前自动执行三重校验，违规或退出即熔断）' : '已关闭终端 claude 命令保护并移除命令垫片');
+        }
+        if (previous.antigravityCliEnabled !== next.antigravityCliEnabled) {
+          this.logs.add('info', next.antigravityCliEnabled ? '已开启终端 agy 命令接管（新开终端自动走 Antigravity 固定线路）' : '已关闭终端 agy 命令接管并移除命令垫片');
         }
       }
 
@@ -712,14 +713,14 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   private buildCliProtectionState(cfg: AppConfig): CliProtectionState {
     const inspected = this.cliShims.inspectCommandsStatus({
       claudeCliEnabled: cfg.claudeCliEnabled, customClaudeDesktopExePath: cfg.claudeExePath,
-      dedicatedCliCommands: cfg.dedicatedCliCommands,
+      antigravityCliEnabled: cfg.antigravityCliEnabled,
       activeClaudeCommands: this.cliSessions.getActiveCountsByCommand('claude'),
       activeDedicatedCommands: this.cliSessions.getActiveCountsByCommand('antigravity'),
     });
     return {
       shimsDir: this.cliShims.getShimsDir(), userPathRegistered: this.cliShims.isUserPathRegistered(),
       pathSyncError: this.cliShims.getPathSyncError(), claudeCli: inspected.claudeCli,
-      dedicatedClis: inspected.dedicatedClis, totalDedicatedActiveSessions: this.cliSessions.getActiveSessionCount('antigravity'),
+      antigravityCli: inspected.antigravityCli,
     };
   }
 

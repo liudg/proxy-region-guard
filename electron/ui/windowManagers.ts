@@ -1,4 +1,4 @@
-import { BrowserWindow, screen } from 'electron';
+import { BrowserWindow, nativeTheme, screen } from 'electron';
 import * as path from 'node:path';
 import { AlertPayload, AppStateSnapshot, GuardStatus } from '../../src/shared/types';
 import { ConfigStore } from '../system';
@@ -102,9 +102,12 @@ export class MainWindowManager {
     this.mainWindowReadyToShow = !revealOnReady;
     let suppressFirstShowAutoCheck = skipInitialAutoCheck;
 
+    const themeMode = this.deps.getConfigStore()?.get().themeMode ?? 'system';
+    const isDark = themeMode === 'dark' || (themeMode === 'system' && nativeTheme.shouldUseDarkColors);
+
     const win = new BrowserWindow({
-      width: 720, height: 540, minWidth: 640, minHeight: 480, center: true, frame: false, transparent: false,
-      backgroundColor: '#0B1120', show: false, icon: createWindowAppIcon(this.deps.getSnapshot()?.status ?? 'unset'), title: '代理地区卫士',
+      width: 600, height: 430, minWidth: 560, minHeight: 380, center: true, frame: false, transparent: false,
+      backgroundColor: isDark ? '#1E1E1F' : '#F5F5F7', show: false, icon: createWindowAppIcon(this.deps.getSnapshot()?.status ?? 'unset'), title: 'AI 专线',
       webPreferences: { preload: getPreloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
     });
     this.mainWindow = win;

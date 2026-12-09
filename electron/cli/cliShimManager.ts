@@ -2,7 +2,7 @@ import { app } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { normalizeCliCommandName, sanitizeDedicatedCliCommandList } from '../../src/shared/cliCommands';
+import { ANTIGRAVITY_CLI_COMMAND, CLAUDE_CLI_COMMANDS, normalizeCliCommandName } from '../../src/shared/cliCommands';
 import { CliCommandStatusItem, PrivateChannelId } from '../../src/shared/types';
 import { callWin32Helper, resolveBundledShimTemplatePath } from '../system';
 
@@ -23,7 +23,7 @@ export interface SyncCliShimsOptions {
   claudeCliEnabled: boolean;
   claudeDedicatedPort: number;
   customClaudeDesktopExePath?: string;
-  dedicatedCliCommands: string[];
+  antigravityCliEnabled: boolean;
   antigravityDedicatedPort: number;
   registrySubKeyOverride?: string;
   simulatedSystemPath?: string;
@@ -179,7 +179,7 @@ interface CachedInspectBase {
   key: string;
   at: number;
   claudeBase: Omit<CliCommandStatusItem, 'activeSessions'>;
-  dedBases: Array<Omit<CliCommandStatusItem, 'activeSessions'>>;
+  agBase: Omit<CliCommandStatusItem, 'activeSessions'>;
 }
 
 export class CliShimManager {
@@ -204,13 +204,14 @@ export class CliShimManager {
     userDataDir?: string;
     claudeCliEnabled: boolean;
     customClaudeDesktopExePath?: string;
-    dedicatedCliCommands: string[];
+    antigravityCliEnabled: boolean;
     activeClaudeCommands: Map<string, number>;
     activeDedicatedCommands: Map<string, number>;
     pathEnvOverride?: string;
-  }): { claudeCli: CliCommandStatusItem; dedicatedClis: CliCommandStatusItem[] } {
-    const shimsDir = this.getShimsDir(options.userDataDir), dedCmds = sanitizeDedicatedCliCommandList(options.dedicatedCliCommands);
+  }): { claudeCli: CliCommandStatusItem; antigravityCli: CliCommandStatusItem } {
+    const shimsDir = this.getShimsDir(options.userDataDir);
     const claudeActiveCount = (options.activeClaudeCommands.get('claude') || 0) + (options.activeClaudeCommands.get('claude-code') || 0);
+    const agActiveCount = options.activeDedicatedCommands.get(ANTIGRAVITY_CLI_COMMAND) || 0;
     const useCache = options.pathEnvOverride === undefined;
     let cacheKey = '';
     if (useCache) {
@@ -218,14 +219,14 @@ export class CliShimManager {
       try { shimsMtime = fs.statSync(shimsDir, { throwIfNoEntry: false })?.mtimeMs ?? -1; } catch { shimsMtime = -1; }
       cacheKey = [
         shimsDir, shimsMtime, options.claudeCliEnabled ? '1' : '0', options.customClaudeDesktopExePath || '',
-        dedCmds.join(','), this.userPathRegistered ? '1' : '0', this.pathSyncError || '',
+        options.antigravityCliEnabled ? '1' : '0', this.userPathRegistered ? '1' : '0', this.pathSyncError || '',
         this.lastMergedRegistryPath ?? '', process.env.PATH ?? process.env.Path ?? '',
       ].join('\0');
       const hit = this.inspectCache;
       if (hit && hit.key === cacheKey && Date.now() - hit.at < 5000) {
         return {
           claudeCli: { ...hit.claudeBase, activeSessions: claudeActiveCount },
-          dedicatedClis: hit.dedBases.map((b) => ({ ...b, activeSessions: options.activeDedicatedCommands.get(b.command) || 0 })),
+          antigravityCli: { ...hit.agBase, activeSessions: agActiveCount },
         };
       }
     }
@@ -244,21 +245,22 @@ export class CliShimManager {
       detectedTargetPath: claudeTarget, shadowedByPath: claudeShadowedBy,
     };
 
-    const dedBases: Array<Omit<CliCommandStatusItem, 'activeSessions'>> = dedCmds.map((cmd) => {
-      const target = resolveRealCliExecutableOnHost(cmd, shimsDir, false, effectiveLookupPath);
-      const shimExists = fs.existsSync(path.join(shimsDir, `${cmd}.exe`));
-      const shadowedBy = shimExists && shadowLookupPath !== null ? findShadowingExecutableInMergedPath(cmd, shimsDir, shadowLookupPath) : null;
-      return {
-        command: cmd, channel: 'antigravity', enabled: true,
-        shimReady: shimExists && this.userPathRegistered && !this.pathSyncError && shadowedBy === null,
-        detectedTargetPath: target, shadowedByPath: shadowedBy,
-      };
-    });
+    const agTarget = resolveRealCliExecutableOnHost(ANTIGRAVITY_CLI_COMMAND, shimsDir, false, effectiveLookupPath);
+    const agShimExists = fs.existsSync(path.join(shimsDir, `${ANTIGRAVITY_CLI_COMMAND}.exe`));
+    const agShadowedBy = options.antigravityCliEnabled && agShimExists && shadowLookupPath !== null
+      ? findShadowingExecutableInMergedPath(ANTIGRAVITY_CLI_COMMAND, shimsDir, shadowLookupPath)
+      : null;
 
-    if (useCache) this.inspectCache = { key: cacheKey, at: Date.now(), claudeBase, dedBases };
+    const agBase: Omit<CliCommandStatusItem, 'activeSessions'> = {
+      command: ANTIGRAVITY_CLI_COMMAND, channel: 'antigravity', enabled: options.antigravityCliEnabled,
+      shimReady: options.antigravityCliEnabled && agShimExists && this.userPathRegistered && !this.pathSyncError && agShadowedBy === null,
+      detectedTargetPath: agTarget, shadowedByPath: agShadowedBy,
+    };
+
+    if (useCache) this.inspectCache = { key: cacheKey, at: Date.now(), claudeBase, agBase };
     return {
       claudeCli: { ...claudeBase, activeSessions: claudeActiveCount },
-      dedicatedClis: dedBases.map((b) => ({ ...b, activeSessions: options.activeDedicatedCommands.get(b.command) || 0 })),
+      antigravityCli: { ...agBase, activeSessions: agActiveCount },
     };
   }
 
@@ -286,15 +288,17 @@ export class CliShimManager {
 
     const desiredPolicies = new Map<string, ShimPolicyMetadata>();
     if (options.claudeCliEnabled) {
-      for (const claudeCmd of ['claude', 'claude-code']) {
+      for (const claudeCmd of CLAUDE_CLI_COMMANDS) {
         desiredPolicies.set(claudeCmd, {
           schema: 1, command: claudeCmd, channel: 'claude', strict: true, dedicatedPort: options.claudeDedicatedPort,
           ...(options.customClaudeDesktopExePath?.trim() ? { customDesktopExePath: options.customClaudeDesktopExePath.trim() } : {}),
         });
       }
     }
-    for (const cmd of sanitizeDedicatedCliCommandList(options.dedicatedCliCommands)) {
-      desiredPolicies.set(cmd, { schema: 1, command: cmd, channel: 'antigravity', strict: false, dedicatedPort: options.antigravityDedicatedPort });
+    if (options.antigravityCliEnabled) {
+      desiredPolicies.set(ANTIGRAVITY_CLI_COMMAND, {
+        schema: 1, command: ANTIGRAVITY_CLI_COMMAND, channel: 'antigravity', strict: false, dedicatedPort: options.antigravityDedicatedPort,
+      });
     }
 
     for (const suffix of ['.policy.json', '.cmd', '.ps1', '.exe'] as const) {

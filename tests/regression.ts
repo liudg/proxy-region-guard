@@ -15,7 +15,7 @@ import { ClashMonitor, MihomoEndpoint, mihomoRequest, NodeSnapshot } from '../el
 import { allocateFreeLoopbackPort, isLoopbackUdpPortBindable, PrivateKernel, PrivateProxyService, verifyCore } from '../electron/kernel';
 import { requestTextViaProxy } from '../electron/net';
 import { ConfigStore } from '../electron/system';
-import { createStatusTrayIcon } from '../electron/ui';
+import { createStatusTrayIcon, createWindowAppIcon } from '../electron/ui';
 import { signUpdateManifest, verifyUpdateManifestSignature } from '../electron/updater';
 import { getTargetServiceVerificationError, isValidIpAddress } from '../src/shared/probeValidation';
 import { isWindowsLocaleMatchingCountry } from '../src/shared/timezones';
@@ -69,7 +69,8 @@ async function run(): Promise<void> {
   assert.equal(isWindowsLocaleMatchingCountry('China Standard Time', 'JP', 'JP'), false);
   assert.equal(isValidIpAddress('not-an-ip'), false);
   assert.ok(getTargetServiceVerificationError(null, 'claude'));
-  assert.ok(!createStatusTrayIcon('checking').isEmpty());
+  for (const st of ['ok', 'mismatch', 'error', 'unset', 'checking'] as const) assert.ok(!createStatusTrayIcon(st).isEmpty());
+  assert.ok(!createWindowAppIcon('ok').isEmpty());
   console.log('通过：端口冲突配置拒绝保存，地区与目标服务校验保持拒绝条件');
 
   const fixture = path.join(root, 'subscriptions'), name = '本地真实转发,#🙂', sourceFile = path.join(fixture, 'profiles', 'local.yaml');

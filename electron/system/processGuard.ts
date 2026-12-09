@@ -136,7 +136,7 @@ const ANTIGRAVITY_PROTECTED_SET = new Set<string>(['antigravity.exe', 'language_
 
 export function isProtectedSystemOrInfraImage(imageNameLower: string, forbidAntigravity = true): boolean {
   const selfExeLower = path.basename(process.execPath).toLowerCase();
-  if (imageNameLower === selfExeLower || imageNameLower === '代理地区卫士.exe' || imageNameLower === 'proxy-region-guard.exe' || CRITICAL_SYSTEM_SET.has(imageNameLower) || PROTECTED_PROXY_INFRA_SET.has(imageNameLower)) {
+  if (imageNameLower === selfExeLower || imageNameLower === 'ai 专线.exe' || imageNameLower === '代理地区卫士.exe' || imageNameLower === 'proxy-region-guard.exe' || CRITICAL_SYSTEM_SET.has(imageNameLower) || PROTECTED_PROXY_INFRA_SET.has(imageNameLower)) {
     return true;
   }
   return forbidAntigravity && ANTIGRAVITY_PROTECTED_SET.has(imageNameLower);

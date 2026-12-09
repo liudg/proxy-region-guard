@@ -145,7 +145,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: 代理地区卫士 ${{ steps.meta.outputs.tag }}
+          name: AI 专线 ${{ steps.meta.outputs.tag }}
           body_path: release/release-notes.md
           draft: false
           prerelease: ${{ contains(steps.meta.outputs.version, '-') }}
