@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { ANTIGRAVITY_CLI_COMMAND } from '../../src/shared/cliCommands';
 import { AntigravityLaunchResult, AntigravityRuntimeState, AppConfig, AppStateSnapshot, ProbeResult } from '../../src/shared/types';
 import { isValidIsoCountryCode } from '../../src/shared/countries';
+import { normalizeIpAddress } from '../../src/shared/probeValidation';
 import { CliLeaseAcquireDecision, CliLeaseAcquireInput } from '../cli';
 import { applyGoogleRegionToProbe, probeGoogleRegionViaProxy, probeOnceViaChannel, simplifyNetworkError } from '../probe';
 import {
@@ -23,11 +24,14 @@ export class AntigravityGuardController {
   private probePromise: Promise<AppStateSnapshot> | null = null;
   private probeSeq = 0;
   private pendingReprobe = false;
+  private pendingFullProbe = false;
   private switchingCount = 0;
   private nodeProbe: ProbeResult | null = null;
   private nodeProbeError: string | null = null;
   private probeAbortController: AbortController | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private lastProbeCompletedAt = 0;
   private reboundDuringProbe = false;
 
   constructor(private readonly ctx: GuardRuntimeContext, private readonly channels: PrivateChannelCoordinator) {}
@@ -71,10 +75,38 @@ export class AntigravityGuardController {
   public prepareManualNodeReset(reason: string): void {
     this.probeSeq++;
     this.abortActiveProbe(reason);
+    this.clearPollingTimer();
+    this.lastProbeCompletedAt = 0;
     this.nodeProbe = null;
   }
 
   public setNodeProbeError(err: string | null): void { this.nodeProbeError = err; }
+
+  public clearPollingTimer(): void {
+    if (this.pollTimer) { clearTimeout(this.pollTimer); this.pollTimer = null; }
+  }
+
+  public syncPollingSchedule(): void {
+    this.clearPollingTimer();
+    if (this.ctx.isStopped() || !this.ctx.isStarted() || !this.ctx.isMainWindowVisible()) return;
+    const cfg = this.ctx.configStore.get();
+    if (!cfg.antigravityClashNode || cfg.heartbeatIntervalSec <= 0) return;
+    if (this.ctx.privateProxies.channels.antigravity.getState().phase !== 'ready') return;
+
+    const pollIntervalMs = Math.max(5, cfg.heartbeatIntervalSec) * 1000;
+    const elapsedMs = this.lastProbeCompletedAt > 0 ? Math.max(0, Date.now() - this.lastProbeCompletedAt) : 0;
+    const delayMs = this.lastProbeCompletedAt > 0 ? Math.max(1000, pollIntervalMs - elapsedMs) : pollIntervalMs;
+
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      if (this.ctx.isStopped() || !this.ctx.isMainWindowVisible()) return;
+      const latestCfg = this.ctx.configStore.get();
+      if (!latestCfg.antigravityClashNode || latestCfg.heartbeatIntervalSec <= 0) return;
+      if (this.ctx.privateProxies.channels.antigravity.getState().phase !== 'ready') return;
+      if (!this.probePromise && this.switchingCount === 0) void this.probeNodeNow({ lightweight: true });
+      else this.syncPollingSchedule();
+    }, delayMs);
+  }
 
   public handleListenerRebound(): void {
     if (this.ctx.isStopped()) return;
@@ -88,12 +120,16 @@ export class AntigravityGuardController {
         this.debounceTimer = null;
         if (!this.ctx.isStopped()) void this.probeNodeNow();
       }, 250);
+    } else if (cfg.antigravityClashNode && this.ctx.privateProxies.getState().antigravity.phase === 'ready' && this.switchingCount === 0) {
+      this.syncPollingSchedule();
     }
   }
 
   public handleChannelLost(reason: string): void {
     this.probeSeq++;
     this.abortActiveProbe(reason);
+    this.clearPollingTimer();
+    this.lastProbeCompletedAt = 0;
     this.nodeProbe = null;
     this.nodeProbeError = reason;
   }
@@ -101,7 +137,10 @@ export class AntigravityGuardController {
   public handlePortConflict(reason: string): void {
     this.probeSeq++;
     this.abortActiveProbe(reason);
+    this.clearPollingTimer();
+    this.lastProbeCompletedAt = 0;
     this.pendingReprobe = false;
+    this.pendingFullProbe = false;
     this.nodeProbe = null;
     this.nodeProbeError = reason;
     this.ctx.logs.add('warn', `antigravity：${reason}`);
@@ -125,6 +164,8 @@ export class AntigravityGuardController {
   public async selectClashNodeInternal(nodeName: string | null, profileUid?: string | null): Promise<AppStateSnapshot> {
     this.probeSeq++;
     this.abortActiveProbe('切换 Antigravity 专属节点');
+    this.clearPollingTimer();
+    this.lastProbeCompletedAt = 0;
     this.nodeProbe = null;
     this.nodeProbeError = null;
     this.switchingCount++;
@@ -163,20 +204,31 @@ export class AntigravityGuardController {
     return this.ctx.getSnapshot();
   }
 
-  public async probeNodeNow(): Promise<AppStateSnapshot> {
+  public async probeNodeNow(options?: { lightweight?: boolean }): Promise<AppStateSnapshot> {
     if (this.ctx.isStopped() || this.switchingCount > 0) return this.ctx.getSnapshot();
+    const requestedLightweight = Boolean(options?.lightweight);
     if (!this.ctx.configStore.get().antigravityClashNode) {
       this.probeSeq++;
       this.abortActiveProbe('未选择 Antigravity 节点');
+      this.clearPollingTimer();
+      this.lastProbeCompletedAt = 0;
       this.pendingReprobe = false;
+      this.pendingFullProbe = false;
       this.reboundDuringProbe = false;
       this.nodeProbe = null;
       this.nodeProbeError = null;
       this.ctx.emitState();
       return this.ctx.getSnapshot();
     }
-    if (this.probePromise) { this.pendingReprobe = true; return this.probePromise; }
+    if (this.probePromise) {
+      if (!requestedLightweight) {
+        this.pendingReprobe = true;
+        this.pendingFullProbe = true;
+      }
+      return this.probePromise;
+    }
 
+    let runLightweight = requestedLightweight;
     let p: Promise<AppStateSnapshot> | null = null;
     const runProbe = async (): Promise<AppStateSnapshot> => {
       try {
@@ -186,7 +238,10 @@ export class AntigravityGuardController {
         const agKernel = this.ctx.privateProxies.channels.antigravity;
 
         while (!this.ctx.isStopped() && this.switchingCount === 0) {
+          const forceFull = this.pendingFullProbe;
           this.pendingReprobe = false;
+          this.pendingFullProbe = false;
+          if (forceFull) runLightweight = false;
           const seqAtStart = ++this.probeSeq, curCfg = this.ctx.configStore.get(), targetNode = curCfg.antigravityClashNode;
           if (!targetNode) { this.nodeProbe = null; this.nodeProbeError = null; break; }
 
@@ -194,7 +249,7 @@ export class AntigravityGuardController {
             if (!this.ctx.isStopped() && !this.isCurrentProbe(seqAtStart, curCfg)) {
               if (this.ctx.configStore.get().antigravityClashNode) {
                 if (agKernel.getState().phase !== 'ready') return false;
-                retriedBinding = false; reboundCount = 0;
+                retriedBinding = false; reboundCount = 0; runLightweight = false;
                 return true;
               }
               this.nodeProbe = null; this.nodeProbeError = null;
@@ -207,6 +262,13 @@ export class AntigravityGuardController {
           let probeSuccess: ProbeResult | null = null, lastErrMsg = '探测超时';
           const proxyUrl = `http://127.0.0.1:${curCfg.antigravityDedicatedPort}`;
           const channelDesc = `Antigravity 专属端口 (127.0.0.1:${curCfg.antigravityDedicatedPort})`;
+          const prevProbe = this.nodeProbe;
+          const canReuseGoogle = Boolean(
+            runLightweight &&
+            prevProbe &&
+            !this.nodeProbeError &&
+            (isValidIsoCountryCode(prevProbe.googleCountryCode) || prevProbe.googleAiSupported !== undefined)
+          );
 
           try {
             const bindRes = await this.channels.checkPrivateReady('antigravity', agController.signal);
@@ -218,6 +280,7 @@ export class AntigravityGuardController {
                 if (recovered !== 'failed' && this.isCurrentProbe(seqAtStart, curCfg)) { retriedBinding = true; continue; }
               }
               if (!this.isCurrentProbe(seqAtStart, curCfg)) { if (tryContinueSuperseded()) continue; break; }
+              this.lastProbeCompletedAt = Date.now();
               this.nodeProbe = null;
               this.nodeProbeError = agKernel.getState().error || bindRes.error || `专属端口 127.0.0.1:${curCfg.antigravityDedicatedPort} 未就绪`;
               if (this.pendingReprobe && this.ctx.configStore.get().antigravityClashNode) { retriedBinding = false; reboundCount = 0; continue; }
@@ -226,13 +289,24 @@ export class AntigravityGuardController {
 
             if (!this.isCurrentProbe(seqAtStart, curCfg)) { if (tryContinueSuperseded()) continue; break; }
             this.reboundDuringProbe = false;
-            const [firstPass, googleObs] = await Promise.all([
-              probeOnceViaChannel({
-                proxyUrl, viaChannel: channelDesc, timeoutMs: 7500, defaultErrMsg: '探测超时', includeCustom: false,
-                transportHosts: agKernel.getBoundTransportHosts(), signal: agController.signal, geoIp: this.ctx.geoIp,
-              }),
-              probeGoogleRegionViaProxy(proxyUrl, agController.signal),
-            ]);
+
+            const generalOpts = {
+              proxyUrl, viaChannel: channelDesc, timeoutMs: 7500, defaultErrMsg: '探测超时', includeCustom: false,
+              transportHosts: agKernel.getBoundTransportHosts(), signal: agController.signal, geoIp: this.ctx.geoIp,
+            };
+
+            let firstPass: Awaited<ReturnType<typeof probeOnceViaChannel>>;
+            let googleObs: Awaited<ReturnType<typeof probeGoogleRegionViaProxy>> | undefined;
+            if (canReuseGoogle) {
+              firstPass = await probeOnceViaChannel(generalOpts);
+            } else {
+              const [pass, gObs] = await Promise.all([
+                probeOnceViaChannel(generalOpts),
+                probeGoogleRegionViaProxy(proxyUrl, agController.signal),
+              ]);
+              firstPass = pass;
+              googleObs = gObs;
+            }
 
             if (this.ctx.isStopped() || agController.signal.aborted) { if (tryContinueSuperseded()) continue; break; }
             if (firstPass.localProxyRefused && !retriedBinding && this.isCurrentProbe(seqAtStart, curCfg)) {
@@ -244,7 +318,18 @@ export class AntigravityGuardController {
             lastErrMsg = firstPass.errMsg;
             if (probeSuccess && this.isCurrentProbe(seqAtStart, curCfg)) {
               agKernel.clearForwardingError();
-              applyGoogleRegionToProbe(probeSuccess, googleObs);
+              if (canReuseGoogle && prevProbe && probeSuccess.countryCode.toUpperCase() === prevProbe.countryCode.toUpperCase()) {
+                probeSuccess.googleCountryCode = prevProbe.googleCountryCode;
+                probeSuccess.googleCountryName = prevProbe.googleCountryName;
+                probeSuccess.googleAiSupported = prevProbe.googleAiSupported;
+                probeSuccess.regionMismatchDetail = prevProbe.regionMismatchDetail ?? null;
+              } else {
+                const freshGoogle = canReuseGoogle
+                  ? await probeGoogleRegionViaProxy(proxyUrl, agController.signal)
+                  : googleObs ?? null;
+                if (this.ctx.isStopped() || agController.signal.aborted) { if (tryContinueSuperseded()) continue; break; }
+                applyGoogleRegionToProbe(probeSuccess, freshGoogle);
+              }
             }
           } finally {
             if (this.probeAbortController === agController) this.probeAbortController = null;
@@ -254,13 +339,40 @@ export class AntigravityGuardController {
           if (!this.isCurrentProbe(seqAtStart, curCfg)) { if (tryContinueSuperseded()) continue; break; }
           if (this.reboundDuringProbe && reboundCount < MAX_IN_FLIGHT_REBOUND_CONTINUES && (!probeSuccess || !isValidIsoCountryCode(probeSuccess.googleCountryCode))) {
             reboundCount++;
+            runLightweight = false;
             continue;
           }
 
+          this.lastProbeCompletedAt = Date.now();
           if (probeSuccess) {
+            const normalizedIp = normalizeIpAddress(probeSuccess.ip);
+            if (normalizedIp) probeSuccess.ip = normalizedIp;
+            const prevMismatch = this.nodeProbe?.regionMismatchDetail || null;
             this.nodeProbe = probeSuccess;
             this.nodeProbeError = null;
-            if (probeSuccess.regionMismatchDetail) this.ctx.logs.add('warn', `Antigravity 节点地区预警 [${targetNode}]：${probeSuccess.regionMismatchDetail}`);
+            if (normalizedIp) {
+              const recorded = this.ctx.nodeQuality.recordSample({
+                channel: 'antigravity',
+                profileUid: curCfg.antigravityClashProfileUid,
+                nodeName: targetNode,
+                ipv4Only: false,
+                fingerprint: agKernel.getSnapshot()?.fingerprint ?? null,
+                ip: normalizedIp,
+                latencyMs: probeSuccess.latencyMs,
+                checkedAt: probeSuccess.checkedAt,
+              });
+              if (recorded && recorded.previousLevel !== 'hopping' && recorded.summary.level === 'hopping') {
+                this.ctx.logs.add(
+                  'warn',
+                  `Antigravity 线路 [${targetNode}] 近期出口 IP 反复跳变（近 ${recorded.summary.sampleCount} 次跳变 ${recorded.summary.ipChangeCount} 次 · ${recorded.summary.distinctIpCount} 个 IP）`
+                );
+              } else if (recorded?.ipChanged && recorded.previousIp) {
+                this.ctx.logs.add('info', `Antigravity 线路 [${targetNode}] 出口 IP 变更：${recorded.previousIp} → ${normalizedIp} (${probeSuccess.latencyMs}ms)`);
+              }
+            }
+            if (probeSuccess.regionMismatchDetail && (!runLightweight || probeSuccess.regionMismatchDetail !== prevMismatch)) {
+              this.ctx.logs.add('warn', `Antigravity 节点地区预警 [${targetNode}]：${probeSuccess.regionMismatchDetail}`);
+            }
           } else {
             this.nodeProbe = null;
             this.nodeProbeError = simplifyNetworkError(lastErrMsg, channelDesc);
@@ -274,6 +386,7 @@ export class AntigravityGuardController {
         if (this.probePromise === p) this.probePromise = null;
         this.ctx.emitState();
       }
+      this.syncPollingSchedule();
       return this.ctx.getSnapshot();
     };
 
@@ -349,7 +462,7 @@ export class AntigravityGuardController {
   }
 
   public buildRuntimeState(): AntigravityRuntimeState {
-    const cfg = this.ctx.configStore.get(), kernel = this.ctx.privateProxies.channels.antigravity.getState();
+    const cfg = this.ctx.configStore.get(), agChannel = this.ctx.privateProxies.channels.antigravity, kernel = agChannel.getState();
     let launchHint: string | null = null;
     if (!this.detectedExe) launchHint = '未检测到 Antigravity.exe 安装路径，请在下方手动浏览指定';
     else if (!cfg.antigravityClashNode) launchHint = '请先在上方下拉框中选择要绑定的 Clash 代理节点';
@@ -362,6 +475,13 @@ export class AntigravityGuardController {
       cliSessionCount: this.ctx.cliSessions.getActiveSessionCount('antigravity'),
       proxiedSession: this.proxiedSession, canLaunch: launchHint === null, launchHint,
       isProbingNode: this.isProbing, nodeProbe: this.nodeProbe ? { ...this.nodeProbe } : null, nodeProbeError: this.nodeProbeError,
+      nodeQuality: this.ctx.nodeQuality.getSummary(
+        'antigravity',
+        cfg.antigravityClashProfileUid,
+        cfg.antigravityClashNode,
+        false,
+        agChannel.getSnapshot()?.fingerprint ?? null
+      ),
     };
   }
 
@@ -407,6 +527,7 @@ export class AntigravityGuardController {
 
   public stop(): void {
     this.abortActiveProbe('应用已停止');
+    this.clearPollingTimer();
     if (this.debounceTimer) { clearTimeout(this.debounceTimer); this.debounceTimer = null; }
   }
 }

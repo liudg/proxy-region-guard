@@ -12,6 +12,7 @@ import { requestTextViaProxy } from '../../electron/net';
 import { BUILTIN_TRACE_ENDPOINTS, MIN_CONSENSUS_MATCHES, selectProbeEndpointsForTransportHosts, TraceEndpoint } from '../../electron/probe';
 import { ConfigStore, GeoIpService, readWindowsLocaleState } from '../../electron/system';
 import { getTargetServiceVerificationError } from '../../src/shared/probeValidation';
+import { makeNodePickerQualityKey } from '../../src/shared/nodeQuality';
 import { isWindowsLocaleMatchingCountry, resolveWindowsTimeZoneForCountry } from '../../src/shared/timezones';
 import { createConsensusRelayRig } from './consensusRelayFixtures';
 import { closeServer, extractEchoIpFromBody, freePort, readLeaseEndpoint, reloadKernelConfig, root, trackService, until, untrackService, writeVergeProfile } from './testHarness';
@@ -97,6 +98,7 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       hosts: Object.fromEntries(allFiveOrdered.map((d) => [`hop.${d}`, '127.0.0.1'])),
       proxies: [
         { name: '五源标准节点', type: 'http', server: '127.0.0.1', port: upstreamPort },
+        { name: '节点质量跳IP观测节点', type: 'http', server: '127.0.0.1', port: upstreamPort },
         { name: '受限前置跳板', type: 'http', server: `hop.${excludedThreeDomains[2]}`, port: connectHopPort, headers: { Host: `edge.${excludedThreeDomains[1]}` } },
         { name: '双源受限节点', type: 'http', server: `hop.${excludedThreeDomains[0]}`, port: upstreamPort, 'dialer-proxy': '受限前置跳板' },
         { name: '四源复核节点', type: 'http', server: `hop.${fifthExcludedDomain}`, port: upstreamPort },
@@ -632,7 +634,57 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
       await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([]));
     }
 
-    console.log('通过：基于独立真实测试节点完成错峰对冲、零常规源 Claude 出口检查、单源旁路共识、双源 1:1 双序冲突、多源跨国分流双序与告警同源配对、Antigravity 冲突取消重测及对冲/复核期端口拒绝自动重绑');
+    // (5) 双通道节点质量滑窗采集（反复跳 IP 识别）+ Antigravity 轻量轮询保留 Google 地区核验结果回归
+    await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([], outboundGroup));
+    await bindSubNode('节点质量跳IP观测节点');
+    const q1 = await subEngine.probeClaudeNodeNow('质量采样-1', true);
+    assert.equal(q1.claudeState.nodeQuality?.level, 'sampling');
+    assert.equal(q1.claudeState.nodeQuality?.sampleCount, 1);
+    await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([], foreignTarget));
+    const q2 = await subEngine.probeClaudeNodeNow('质量采样-2', true);
+    assert.equal(q2.claudeState.nodeQuality?.level, 'changed');
+    assert.equal(q2.claudeState.nodeQuality?.ipChangeCount, 1);
+    await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([], outboundGroup));
+    const q3 = await subEngine.probeClaudeNodeNow('质量采样-3', true);
+    assert.equal(q3.claudeState.nodeQuality?.level, 'hopping');
+    assert.equal(q3.claudeState.nodeQuality?.ipChangeCount, 2);
+    assert.equal(q3.claudeState.nodeQuality?.distinctIpCount, 2);
+    assert.equal(q3.nodeQualityIndex?.[makeNodePickerQualityKey('claude', 'reduced-prof', '节点质量跳IP观测节点')]?.level, 'hopping');
+    assert.ok(q3.logs.some((l) => l.level === 'warn' && l.message.includes('反复跳变')));
+
+    // 验证 Antigravity 通道质量采集、轻量轮询（不重复拉取 Google/YouTube 页面并保留地区结果）以及跳 IP 升级
+    await subService.channels.antigravity.select(subCat.capture('reduced-prof', '节点质量跳IP观测节点'), agLivePort);
+    subStore.update({
+      antigravityClashNode: '节点质量跳IP观测节点',
+      antigravityClashProfileUid: 'reduced-prof',
+      antigravityClashProfileName: '受限源测试订阅',
+      antigravityDedicatedPort: agLivePort,
+    });
+    const agFull = await subEngine.probeAntigravityNodeNow();
+    assert.equal(agFull.antigravityState.nodeQuality?.level, 'sampling');
+    assert.equal(agFull.antigravityState.nodeQuality?.sampleCount, 1);
+    assert.equal(agFull.antigravityState.nodeProbe?.googleCountryCode, proxyCountry);
+
+    // 阻断 youtube/google 验证轻量轮询不会重爬 Google 页面，且仍能累计质量样本达到 stable
+    await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig(['DOMAIN-SUFFIX,youtube.com,REJECT-DROP', 'DOMAIN-SUFFIX,google.com,REJECT-DROP'], outboundGroup));
+    const agLight1 = await subEngine.antigravity.probeNodeNow({ lightweight: true });
+    assert.equal(agLight1.antigravityState.nodeQuality?.sampleCount, 2);
+    assert.equal(agLight1.antigravityState.nodeQuality?.level, 'sampling');
+    assert.equal(agLight1.antigravityState.nodeProbe?.googleCountryCode, proxyCountry);
+    const agLight2 = await subEngine.antigravity.probeNodeNow({ lightweight: true });
+    assert.equal(agLight2.antigravityState.nodeQuality?.sampleCount, 3);
+    assert.equal(agLight2.antigravityState.nodeQuality?.level, 'stable');
+    assert.equal(agLight2.antigravityState.nodeProbe?.googleCountryCode, proxyCountry);
+    assert.equal(agLight2.nodeQualityIndex?.[makeNodePickerQualityKey('antigravity', 'reduced-prof', '节点质量跳IP观测节点')]?.level, 'stable');
+
+    // 恢复正常路由并验证 setMainWindowVisible 切换无异常
+    await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([], outboundGroup));
+    subEngine.setMainWindowVisible(true);
+    subEngine.setMainWindowVisible(false);
+    subStore.update({ antigravityClashNode: null, antigravityClashProfileUid: null, antigravityClashProfileName: null });
+    await subService.channels.antigravity.select(null, agLivePort);
+
+    console.log('通过：基于独立真实测试节点完成错峰对冲、零常规源 Claude 出口检查、单源旁路共识、双源 1:1 双序冲突、多源跨国分流双序与告警同源配对、Antigravity 冲突取消重测、对冲/复核期端口拒绝自动重绑及双通道跳 IP 质量轮询');
   } finally {
     onSubGeoLookup = null;
     subEngine?.stop();

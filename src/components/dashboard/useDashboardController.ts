@@ -24,11 +24,15 @@ export function useDashboardController() {
   const [isRefreshingCli, setIsRefreshingCli] = useState(false);
   const [isLaunchingClaude, setIsLaunchingClaude] = useState(false);
   const [isSwitchingNode, setIsSwitchingNode] = useState(false);
+  const [isManualProbingClaude, setIsManualProbingClaude] = useState(false);
   const [isLaunchingAg, setIsLaunchingAg] = useState(false);
   const [isSwitchingAgNode, setIsSwitchingAgNode] = useState(false);
+  const [isManualProbingAg, setIsManualProbingAg] = useState(false);
   const [isUpdatingCli, setIsUpdatingCli] = useState(false);
   const [isRestartingKernel, setIsRestartingKernel] = useState<PrivateChannelId | null>(null);
   const [isActionBusy, setIsActionBusy] = useState(false);
+  const [logsSheetOpen, setLogsSheetOpen] = useState(false);
+  const [seenWarningLogId, setSeenWarningLogId] = useState<string | null>(null);
   const [pendingAgConfirm, setPendingAgConfirm] = useState<PendingAgConfirm>(null);
   const [pendingClaudeConfirm, setPendingClaudeConfirm] = useState<PendingClaudeConfirm>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -92,6 +96,12 @@ export function useDashboardController() {
   }, [updateModalOpen, isApplyingUpdate, state?.updateState.status]);
 
   useEffect(() => {
+    if (!state || !logsSheetOpen) return;
+    const latestWarn = state.logs.find((item) => item.level === 'warn' || item.level === 'danger');
+    if (latestWarn) setSeenWarningLogId(latestWarn.id);
+  }, [state, logsSheetOpen]);
+
+  useEffect(() => {
     if (!state) return;
     setDedicatedPortInput(String(state.config.dedicatedProxyPort));
     setAgDedicatedPortInput(String(state.config.antigravityDedicatedPort));
@@ -109,6 +119,12 @@ export function useDashboardController() {
       setPendingAgConfirm(null);
     }
   }, [state, pendingAgConfirm]);
+
+  useEffect(() => {
+    if (!state || !logsSheetOpen) return;
+    const latestWarn = state.logs.find((item) => item.level === 'warn' || item.level === 'danger');
+    if (latestWarn) setSeenWarningLogId(latestWarn.id);
+  }, [state, logsSheetOpen]);
 
   useEffect(() => {
     if (!state) return;
@@ -203,6 +219,82 @@ export function useDashboardController() {
       showFeedback(target, true, '已重新检测终端命令状态');
     } catch (err) { notifyError(err, target); }
     finally { setIsRefreshingCli(false); }
+  };
+
+  const handleProbeClaudeNode = async () => {
+    if (isManualProbingClaude || isSwitchingNode) return;
+    const prevIp = state?.claudeState.nodeProbe?.claudeTraceIp || state?.claudeState.nodeProbe?.ip || null;
+    const startedAt = Date.now();
+    setIsManualProbingClaude(true);
+    try {
+      const next = await window.guardAPI.probeClaudeNode('手动重测线路');
+      const remain = 520 - (Date.now() - startedAt);
+      if (remain > 0) await new Promise((r) => setTimeout(r, remain));
+      setState(next);
+      const nextProbe = next.claudeState.nodeProbe;
+      if (nextProbe && !next.claudeState.nodeProbeError && !nextProbe.claudeTraceError) {
+        const nextIp = nextProbe.claudeTraceIp || nextProbe.ip;
+        showFeedback(
+          'claude',
+          true,
+          prevIp && nextIp && prevIp !== nextIp
+            ? `重测完成 · 出口 IP 已变更为 ${nextIp} (${nextProbe.latencyMs} ms)`
+            : `线路检测完成 · ${nextProbe.latencyMs} ms`
+        );
+      }
+    } catch (err) {
+      notifyError(err, 'claude');
+    } finally {
+      setIsManualProbingClaude(false);
+    }
+  };
+
+  const handleProbeAntigravityNode = async () => {
+    if (isManualProbingAg || isSwitchingAgNode) return;
+    const prevIp = state?.antigravityState.nodeProbe?.ip || null;
+    const startedAt = Date.now();
+    setIsManualProbingAg(true);
+    try {
+      const next = await window.guardAPI.probeAntigravityNode();
+      const remain = 520 - (Date.now() - startedAt);
+      if (remain > 0) await new Promise((r) => setTimeout(r, remain));
+      setState(next);
+      const nextProbe = next.antigravityState.nodeProbe;
+      if (nextProbe && !next.antigravityState.nodeProbeError) {
+        showFeedback(
+          'ag',
+          true,
+          prevIp && nextProbe.ip && prevIp !== nextProbe.ip
+            ? `重测完成 · 出口 IP 已变更为 ${nextProbe.ip} (${nextProbe.latencyMs} ms)`
+            : `线路检测完成 · ${nextProbe.latencyMs} ms`
+        );
+      }
+    } catch (err) {
+      notifyError(err, 'ag');
+    } finally {
+      setIsManualProbingAg(false);
+    }
+  };
+
+  const handleToggleLogsSheet = () => {
+    setLogsSheetOpen((prev) => {
+      const next = !prev;
+      if (next && state) {
+        const latestWarn = state.logs.find((item) => item.level === 'warn' || item.level === 'danger');
+        if (latestWarn) setSeenWarningLogId(latestWarn.id);
+      }
+      return next;
+    });
+  };
+
+  const handleClearLogs = async () => {
+    try {
+      const next = await window.guardAPI.clearLogs();
+      setSeenWarningLogId(null);
+      setState(next);
+    } catch (err) {
+      notifyError(err, 'global');
+    }
   };
 
   const executeSelectClaudeNode = async (nodeName: string | null, profileUid: string | null) => {
@@ -378,6 +470,7 @@ export function useDashboardController() {
   const handleSwitchMainTab = (nextTab: ActiveTab) => {
     if (nextTab !== 'settings') lastToolTabRef.current = nextTab;
     setNodePickerChannel(null);
+    setLogsSheetOpen(false);
     setPendingAgConfirm(null); setPendingClaudeConfirm(null); setPendingUpdateConfirm(false); setActiveTab(nextTab);
   };
 
@@ -398,16 +491,19 @@ export function useDashboardController() {
 
   const claudeDotClass = buildClaudeHeroModel(state, { isSwitchingNode }).tone;
   const agDotClass = buildAntigravityHeroModel(state, { isSwitchingNode: isSwitchingAgNode }).tone;
+  const latestWarningLogId = state.logs.find((item) => item.level === 'warn' || item.level === 'danger')?.id ?? null;
+  const hasUnreadWarningLog = Boolean(!logsSheetOpen && latestWarningLogId && latestWarningLogId !== seenWarningLogId);
 
   return {
     ready: true as const,
     resolvedTheme,
     state, setState, activeTab, settingsSubTab, setSettingsSubTab, openSettingsSection,
     nodePickerChannel, setNodePickerChannel,
+    logsSheetOpen, setLogsSheetOpen, hasUnreadWarningLog, handleToggleLogsSheet, handleClearLogs,
     copiedClaudeIp, copiedAgIp, copiedAgProxy, dedicatedPortInput, setDedicatedPortInput, agDedicatedPortInput, setAgDedicatedPortInput,
-    isRefreshingCli, isUpdatingCli, isActionBusy, isRestartingKernel, isLaunchingClaude, isSwitchingNode,
+    isRefreshingCli, isUpdatingCli, isActionBusy, isRestartingKernel, isLaunchingClaude, isSwitchingNode, isManualProbingClaude,
     claudeFeedback: feedbacks.claude, agFeedback: feedbacks.ag, globalNotice: feedbacks.global, updateFeedback: feedbacks.update,
-    isLaunchingAg, isSwitchingAgNode,
+    isLaunchingAg, isSwitchingAgNode, isManualProbingAg,
     pendingAgConfirm, setPendingAgConfirm, pendingClaudeConfirm, setPendingClaudeConfirm,
     updateModalOpen, setUpdateModalOpen, pendingUpdateConfirm, setPendingUpdateConfirm, isApplyingUpdate,
     isAlreadyChinaDefaultLocale,
@@ -417,6 +513,7 @@ export function useDashboardController() {
     claudeDotClass, agDotClass,
     closeButtonTitle: config.closeToTray ? '隐藏到系统托盘（后台继续运行）' : '关闭窗口',
     notifyError, updateConfigSafe, handleCopyClaudeIp, handleCopyAgIp, handleCopyAgProxyUrl, handleRestartPrivateKernel, handleRefreshCliState,
+    handleProbeClaudeNode, handleProbeAntigravityNode,
     executeSelectClaudeNode, handleSelectClaudeNode, executeSaveDedicatedPort, handleSaveDedicatedPort,
     executeToggleClaudeForceIpv4, handleToggleClaudeForceIpv4, handleSyncLocaleFromClaude,
     executeRestoreChinaLocale, handleClickRestoreChinaLocale, handleLaunchClaude, executeTerminateClaude, handleTerminateClaude,

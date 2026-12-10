@@ -7,7 +7,7 @@ import { ClashMonitor } from '../clash';
 import { CliSessionServer, CliShimManager } from '../cli';
 import { PrivateProxyService } from '../kernel';
 import { BUILTIN_TRACE_ENDPOINTS, probeAndVerifyClaudeExitConsensus, selectProbeEndpointsForTransportHosts } from '../probe';
-import { ConfigStore, GeoIpService, ProcessKillReport, SystemProxyState, WindowsLocaleReadOptions } from '../system';
+import { ConfigStore, GeoIpService, NodeQualityStore, ProcessKillReport, SystemProxyState, WindowsLocaleReadOptions } from '../system';
 import {
   ClaudePolicySnapshotInput, ClaudeSafetyCheck, GuardAlertInput, hasConfirmedClaudeProbeViolation, VerifiedRegionSnapshot,
 } from './claudeSafetyPolicy';
@@ -30,6 +30,7 @@ export interface ProcessKillQueueLike {
 export interface GuardRuntimeContext {
   readonly configStore: ConfigStore;
   readonly geoIp: GeoIpService;
+  readonly nodeQuality: NodeQualityStore;
   readonly clashMonitor: ClashMonitor;
   readonly privateProxies: PrivateProxyService;
   readonly logs: EventLogStoreLike;
@@ -39,6 +40,7 @@ export interface GuardRuntimeContext {
   isStarted(): boolean;
   isStopped(): boolean;
   isPreparingForUpdate(): boolean;
+  isMainWindowVisible(): boolean;
   getWinLocale(): WindowsLocaleState;
   setWinLocale(locale: WindowsLocaleState): void;
   getLocaleReadOptions(): WindowsLocaleReadOptions | undefined;
@@ -385,6 +387,26 @@ export class ClaudeNodeProbeRunner {
             this.nodeProbe = probeSuccess;
             this.nodeProbeError = null;
             if (!verificationError) claudeKernel.clearForwardingError();
+
+            if (!probeSuccess.claudeTraceError && normalizedTraceIp) {
+              const recorded = ctx.nodeQuality.recordSample({
+                channel: 'claude',
+                profileUid: effectiveProfileUid,
+                nodeName: targetNode,
+                ipv4Only: claudeKernel.getIpv4Only(),
+                fingerprint: claudeKernel.getSnapshot()?.fingerprint ?? null,
+                ip: normalizedTraceIp,
+                latencyMs: probeSuccess.latencyMs,
+                checkedAt: probeSuccess.claudeTraceCheckedAt || probeSuccess.checkedAt,
+                splitExitIp: probeSuccess.ip,
+              });
+              if (recorded && recorded.previousLevel !== 'hopping' && recorded.summary.level === 'hopping') {
+                ctx.logs.add(
+                  'warn',
+                  `Claude 线路 [${label}] 近期出口 IP 反复跳变（近 ${recorded.summary.sampleCount} 次跳变 ${recorded.summary.ipChangeCount} 次 · ${recorded.summary.distinctIpCount} 个 IP）`
+                );
+              }
+            }
 
             const unexpectedIpv6Violation = Boolean(this.cb.isEffectiveForceIpv4(curCfg) && normalizedTraceIp && net.isIPv6(normalizedTraceIp));
             const winLocale = ctx.getWinLocale();

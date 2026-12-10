@@ -22,6 +22,7 @@ export interface HeroStatusModel {
   iconKind: 'flag' | 'brand' | 'checking' | 'fluctuate' | 'error';
   exitIp: string | null;
   exitIpLocked?: boolean;
+  hoppingIpAlert?: { sampleCount: number; ipChangeCount: number; distinctIpCount: number } | null;
   checks: [StatusCheckItem, StatusCheckItem, StatusCheckItem];
   actionKind:
     | 'select-node'
@@ -209,6 +210,11 @@ export function buildClaudeHeroModel(
   const desktopInstalled = Boolean(claudeState.detectedExePath || claudeState.desktopRunning);
   const exitIp = claudeState.lockedSessionIp || probe?.claudeTraceIp || probe?.ip || null;
   const exitIpLocked = Boolean(claudeState.running && claudeState.lockedSessionIp);
+  const quality = claudeState.nodeQuality;
+  const hoppingIpAlert =
+    quality && quality.level === 'hopping'
+      ? { sampleCount: quality.sampleCount, ipChangeCount: quality.ipChangeCount, distinctIpCount: quality.distinctIpCount }
+      : null;
   const winRegionLabel = winLocale.readError ? '读取失败' : (winLocale.regionName || '未知');
   const winTzShort = winLocale.readError ? '读取失败' : formatShortTimeZone(winLocale.timeZoneDisplayName);
   const winTzTitle = winLocale.readError || winLocale.timeZoneDisplayName;
@@ -433,6 +439,7 @@ export function buildClaudeHeroModel(
       iconKind: claudeState.proxyCountryCode ? 'flag' : 'brand',
       exitIp,
       exitIpLocked,
+      hoppingIpAlert,
       checks: [
         { key: exitIpLocked ? '出口已锁定' : '出口与实测', value: `${countryName}${latencySuffix}`, state: 'ok', title: exitIp || countryName },
         { key: '电脑区域', value: winRegionLabel, state: 'ok', title: winLocale.regionName },
@@ -452,6 +459,7 @@ export function buildClaudeHeroModel(
       flagCode: claudeState.proxyCountryCode,
       iconKind: claudeState.proxyCountryCode ? 'flag' : 'brand',
       exitIp,
+      hoppingIpAlert,
       checks: [
         { key: '出口与实测', value: `${readyCountry}（一致）${latencySuffix}`, state: 'ok', title: exitIp || readyCountry },
         { key: '电脑区域', value: winRegionLabel, state: 'ok', title: winLocale.regionName },
@@ -469,6 +477,7 @@ export function buildClaudeHeroModel(
     flagCode: claudeState.proxyCountryCode,
     iconKind: claudeState.proxyCountryCode ? 'flag' : 'brand',
     exitIp,
+    hoppingIpAlert,
     checks: [
       { key: '出口与实测', value: `${readyCountry}（一致）${latencySuffix}`, state: 'ok', title: exitIp || readyCountry },
       { key: '电脑区域', value: winRegionLabel, state: 'ok', title: winLocale.regionName },
@@ -487,6 +496,11 @@ export function buildAntigravityHeroModel(
   const probe = ag.nodeProbe;
   const installed = Boolean(ag.detectedExePath || ag.running);
   const exitIp = probe?.ip || null;
+  const quality = ag.nodeQuality;
+  const hoppingIpAlert =
+    quality && quality.level === 'hopping'
+      ? { sampleCount: quality.sampleCount, ipChangeCount: quality.ipChangeCount, distinctIpCount: quality.distinctIpCount }
+      : null;
   const latencySuffix = probe ? ` · ${probe.latencyMs} ms` : '';
   const regionName = probe?.countryName || '固定';
   const googleIssue = describeAntigravityGoogleIssue(probe, { runningProxied: ag.running && ag.proxiedSession });
@@ -638,6 +652,7 @@ export function buildAntigravityHeroModel(
       flagCode: probe?.countryCode || null,
       iconKind: probe?.countryCode ? 'flag' : 'brand',
       exitIp,
+      hoppingIpAlert,
       checks: [
         { key: '出口线路', value: `${regionName}${latencySuffix}`, state: 'ok', title: exitIp || regionName },
         { key: 'Google 识别', value: probe?.googleCountryName ? `${probe.googleCountryName}（一致）` : '正常', state: 'ok' },
@@ -656,6 +671,7 @@ export function buildAntigravityHeroModel(
       flagCode: probe?.countryCode || null,
       iconKind: probe?.countryCode ? 'flag' : 'brand',
       exitIp,
+      hoppingIpAlert,
       checks: [
         { key: '出口线路', value: `${regionName}${latencySuffix}`, state: probe ? 'ok' : 'muted', title: exitIp || regionName },
         { key: 'Google 识别', value: probe?.googleCountryName ? `${probe.googleCountryName}（一致）` : '待复核', state: probe?.googleCountryName ? 'ok' : 'muted' },
@@ -694,6 +710,7 @@ export function buildAntigravityHeroModel(
     flagCode: probe?.countryCode || null,
     iconKind: probe?.countryCode ? 'flag' : 'brand',
     exitIp,
+    hoppingIpAlert,
     checks: [
       { key: '出口线路', value: `${regionName}${latencySuffix}`, state: probe ? 'ok' : 'muted', title: exitIp || regionName },
       { key: 'Google 识别', value: probe?.googleCountryName ? `${probe.googleCountryName}（一致）` : '待复核', state: probe?.googleCountryName ? 'ok' : 'muted' },

@@ -658,9 +658,35 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     this.clearHeartbeatTimer();
     if (this.ctx.isStopped() || !this.ctx.isStarted()) return;
     const cfg = this.ctx.configStore.get();
-    if (!this.running || !cfg.selectedClashNode || this.verificationRecovery.snapshot !== null) return;
+    if (!cfg.selectedClashNode) return;
+
+    const isRunningNow = this.running;
+    if (isRunningNow) {
+      if (this.verificationRecovery.snapshot !== null) return;
+      const sec = cfg.heartbeatIntervalSec;
+      const pollIntervalMs = (sec > 0 ? Math.min(sec, CLAUDE_MAX_RUNTIME_POLL_SEC) : CLAUDE_MAX_RUNTIME_POLL_SEC) * 1000;
+      const elapsedMs = this.prober.lastClaudeProbeCompletedAt > 0 ? Math.max(0, Date.now() - this.prober.lastClaudeProbeCompletedAt) : 0;
+      const delayMs = this.prober.lastClaudeProbeCompletedAt > 0 ? Math.max(1000, pollIntervalMs - elapsedMs) : pollIntervalMs;
+
+      this.claudeHeartbeatTimer = setTimeout(() => {
+        this.claudeHeartbeatTimer = null;
+        if (this.ctx.isStopped()) return;
+        const latestCfg = this.ctx.configStore.get();
+        if (!this.running || !latestCfg.selectedClashNode || this.verificationRecovery.snapshot !== null) {
+          this.syncHeartbeatSchedule();
+          return;
+        }
+        if (!this.prober.probePromise && !this.safetyKillPromise && this.switchingCount === 0) void this.probeNodeNow('Claude 运行期心跳巡检');
+        else this.syncHeartbeatSchedule();
+      }, delayMs);
+      return;
+    }
+
+    if (!this.ctx.isMainWindowVisible()) return;
     const sec = cfg.heartbeatIntervalSec;
-    const pollIntervalMs = (sec > 0 ? Math.min(sec, CLAUDE_MAX_RUNTIME_POLL_SEC) : CLAUDE_MAX_RUNTIME_POLL_SEC) * 1000;
+    if (sec <= 0) return;
+    if (this.ctx.privateProxies.channels.claude.getState().phase !== 'ready') return;
+    const pollIntervalMs = Math.max(5, sec) * 1000;
     const elapsedMs = this.prober.lastClaudeProbeCompletedAt > 0 ? Math.max(0, Date.now() - this.prober.lastClaudeProbeCompletedAt) : 0;
     const delayMs = this.prober.lastClaudeProbeCompletedAt > 0 ? Math.max(1000, pollIntervalMs - elapsedMs) : pollIntervalMs;
 
@@ -668,8 +694,17 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
       this.claudeHeartbeatTimer = null;
       if (this.ctx.isStopped()) return;
       const latestCfg = this.ctx.configStore.get();
-      if (!this.running || !latestCfg.selectedClashNode || this.verificationRecovery.snapshot !== null) return;
-      if (!this.prober.probePromise && !this.safetyKillPromise) void this.probeNodeNow('Claude 运行期心跳巡检');
+      if (this.running) {
+        this.syncHeartbeatSchedule();
+        return;
+      }
+      if (
+        !this.ctx.isMainWindowVisible() ||
+        !latestCfg.selectedClashNode ||
+        latestCfg.heartbeatIntervalSec <= 0 ||
+        this.ctx.privateProxies.channels.claude.getState().phase !== 'ready'
+      ) return;
+      if (!this.prober.probePromise && !this.safetyKillPromise && this.switchingCount === 0) void this.probeNodeNow('Claude 空闲质量心跳');
       else this.syncHeartbeatSchedule();
     }, delayMs);
   }
@@ -721,6 +756,8 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
         this.debounceTimer = null;
         if (!this.ctx.isStopped()) void this.probeNodeNow('Claude 专属代理端口恢复重测');
       }, 250);
+    } else if (cfg.selectedClashNode && this.ctx.privateProxies.getState().claude.phase === 'ready' && this.switchingCount === 0) {
+      this.syncHeartbeatSchedule();
     }
   }
 
@@ -1051,7 +1088,19 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   public evaluateSafety(requireDedicatedNode = true): ClaudeSafetyCheck { return evaluateClaudeFullSafety(requireDedicatedNode, this.getPolicySnapshotInput()); }
   public getVerifiedProbeCountryCode(): string | null { return getVerifiedClaudeCountryCode(this.prober.nodeProbe); }
   public shouldStopBeforeLocaleChange(targetCode: string, targetTimeZone: string): boolean { return evaluateShouldStopClaudeBeforeLocaleChange(targetCode, targetTimeZone, this.getPolicySnapshotInput()); }
-  public buildRuntimeState(): ClaudeRuntimeState { return buildClaudeRuntimeStateSnapshot(this.getPolicySnapshotInput()); }
+  public buildRuntimeState(): ClaudeRuntimeState {
+    const cfg = this.ctx.configStore.get();
+    const kernel = this.ctx.privateProxies.channels.claude;
+    const snapshot = buildClaudeRuntimeStateSnapshot(this.getPolicySnapshotInput(cfg));
+    snapshot.nodeQuality = this.ctx.nodeQuality.getSummary(
+      'claude',
+      cfg.selectedClashProfileUid,
+      cfg.selectedClashNode,
+      this.isEffectiveForceIpv4(cfg),
+      kernel.getSnapshot()?.fingerprint ?? null
+    );
+    return snapshot;
+  }
 
   public prepareExitDisconnectSync(wasStarted: boolean): void {
     this.bumpRoutingEpoch('AI 专线退出');

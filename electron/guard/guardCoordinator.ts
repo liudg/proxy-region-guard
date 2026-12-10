@@ -16,7 +16,7 @@ import { PrivateProxyService } from '../kernel';
 import {
   applyWindowsTimeZoneAndRegion, ConfigStore, countRunningClaudeProcesses, createUnreadableWindowsLocaleState,
   detectAntigravityInstallation, detectClaudeInstallation, GeoIpService, inspectRunningAntigravityProcesses,
-  ProcessKillReport, queryExactExitIanaTimeZone, readWindowsLocaleState, readWindowsSystemProxy, SystemProxyState,
+  NodeQualityStore, ProcessKillReport, queryExactExitIanaTimeZone, readWindowsLocaleState, readWindowsSystemProxy, SystemProxyState,
   terminateProtectedProcesses, WindowsLocaleReadOptions,
 } from '../system';
 import { UpdaterHostAdapter } from '../updater';
@@ -192,6 +192,7 @@ export class LocaleSyncController {
 
 export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter {
   public readonly logs = new EventLogStore();
+  public readonly nodeQuality: NodeQualityStore;
   public readonly killQueue = new ProcessKillQueue();
   public readonly cliShims = new CliShimManager();
   public readonly cliSessions: CliSessionServer;
@@ -207,6 +208,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   private stopped = false;
   private preparingForUpdate = false;
   private syncingLocale = false;
+  private mainWindowVisible = false;
   private startupRestorePromise: Promise<void> | null = null;
   private readonly applicationChanges = new Set<PrivateChannelId | 'global'>();
   private cachedSysProxy: { state: SystemProxyState; readAt: number } | null = null;
@@ -224,6 +226,9 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     private readonly localeReadOptions?: WindowsLocaleReadOptions
   ) {
     super();
+    this.nodeQuality = new NodeQualityStore({
+      onWarning: (msg) => this.logs.add('warn', msg),
+    });
     this.cliSessions = new CliSessionServer(
       {
         onAcquireLease: (input) => this.handleAcquireCliLease(input),
@@ -234,9 +239,10 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     );
 
     const ctx: GuardRuntimeContext = {
-      configStore: this.configStore, geoIp: this.geoIp, clashMonitor: this.clashMonitor, privateProxies: this.privateProxies,
+      configStore: this.configStore, geoIp: this.geoIp, nodeQuality: this.nodeQuality, clashMonitor: this.clashMonitor, privateProxies: this.privateProxies,
       logs: this.logs, killQueue: this.killQueue, cliSessions: this.cliSessions, cliShims: this.cliShims,
       isStarted: () => this.started, isStopped: () => this.stopped, isPreparingForUpdate: () => this.preparingForUpdate,
+      isMainWindowVisible: () => this.mainWindowVisible,
       getWinLocale: () => this.winLocale,
       setWinLocale: (locale) => { this.winLocaleWriteEpoch++; this.winLocale = locale; },
       getLocaleReadOptions: () => this.localeReadOptions,
@@ -529,6 +535,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     this.startLocalEnvironmentWatcher();
     this.claude.startExclusiveWatcher();
     this.claude.syncHeartbeatSchedule();
+    this.antigravity.syncPollingSchedule();
 
     if (cfg.selectedClashNode) {
       this.claude.beginStartupExternalBaselineIfNeeded(cfg);
@@ -550,6 +557,17 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
     this.claude.stop(wasStarted);
     this.antigravity.stop();
     this.clashMonitor.stop();
+    this.nodeQuality.dispose();
+  }
+
+  public setMainWindowVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.mainWindowVisible === next) return;
+    this.mainWindowVisible = next;
+    if (this.started && !this.stopped) {
+      this.claude.syncHeartbeatSchedule();
+      this.antigravity.syncPollingSchedule();
+    }
   }
 
   public setPreparingForUpdate(preparing: boolean): void {
@@ -558,7 +576,10 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
   }
   public async prepareForUpdate(): Promise<void> { this.setPreparingForUpdate(true); this.stop(); await this.privateProxies.shutdown(); }
   public async resumeAfterUpdateFailure(): Promise<void> { this.preparingForUpdate = false; await this.start(); }
-  public restartHeartbeatTimer(): void { this.claude.syncHeartbeatSchedule(); }
+  public restartHeartbeatTimer(): void {
+    this.claude.syncHeartbeatSchedule();
+    this.antigravity.syncPollingSchedule();
+  }
 
   public async updateConfig(partial: Partial<AppConfig>, options?: { confirmTerminateClaude?: boolean }): Promise<AppConfig> {
     return this.runApplicationChange(async () => {
@@ -655,7 +676,10 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
         }
       }
 
-      if (previous.heartbeatIntervalSec !== next.heartbeatIntervalSec && this.started) this.claude.syncHeartbeatSchedule();
+      if (previous.heartbeatIntervalSec !== next.heartbeatIntervalSec && this.started) {
+        this.claude.syncHeartbeatSchedule();
+        this.antigravity.syncPollingSchedule();
+      }
       if (!previous.claudeExclusiveGuard && next.claudeExclusiveGuard && this.started) this.claude.startExclusiveWatcher();
 
       if (claudeChanged) {
@@ -702,8 +726,8 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
       (hasAg && (channels.antigravity.phase === 'error' || channels.antigravity.phase === 'recovering' || Boolean(channels.antigravity.verificationError)))
     ) return 'error';
     if (
-      (hasClaude && (claudeState.isProbingNode || channels.claude.phase === 'starting')) ||
-      (!hasClaude && hasAg && (antigravityState.isProbingNode || channels.antigravity.phase === 'starting')) ||
+      (hasClaude && ((claudeState.isProbingNode && !claudeState.nodeProbe && !claudeState.nodeProbeError) || channels.claude.phase === 'starting')) ||
+      (!hasClaude && hasAg && ((antigravityState.isProbingNode && !antigravityState.nodeProbe && !antigravityState.nodeProbeError) || channels.antigravity.phase === 'starting')) ||
       claudeState.verificationFailure !== null
     ) return 'checking';
     if (hasClaude && !claudeState.threeWayMatched) return 'mismatch';
@@ -734,6 +758,7 @@ export class GuardCoordinator extends EventEmitter implements UpdaterHostAdapter
       cliState: this.buildCliProtectionState(cfg),
       updateState: this.updateStateProvider ? this.updateStateProvider() : createFallbackUpdateStateSnapshot(),
       geoDbSource: this.geoIp.getSourceDescription(), logs: this.logs.getSnapshot(),
+      nodeQualityIndex: this.nodeQuality.buildPickerIndex(this.claude.isEffectiveForceIpv4(cfg)),
     };
   }
 

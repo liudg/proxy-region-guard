@@ -60,18 +60,28 @@ export interface MainWindowManagerDeps {
   isQuitting: () => boolean;
   onWindowShownForUpdater: () => void;
   onEnsureTrayHealthyOnHide: () => void;
+  onVisibilityChanged?: (visible: boolean) => void;
 }
 
 export class MainWindowManager {
   private mainWindow: BrowserWindow | null = null;
   private mainDestroyTimer: NodeJS.Timeout | null = null;
   private mainWindowReadyToShow = false;
+  private lastReportedVisible = false;
   private readonly suppressAutoCheckWindows = new WeakSet<BrowserWindow>();
 
   constructor(private readonly deps: MainWindowManagerDeps) {}
 
+  private reportVisibility(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.lastReportedVisible === next) return;
+    this.lastReportedVisible = next;
+    this.deps.onVisibilityChanged?.(next);
+  }
+
   private clearDestroyTimer(): void { if (this.mainDestroyTimer) { clearTimeout(this.mainDestroyTimer); this.mainDestroyTimer = null; } }
   public getWindow(): BrowserWindow | null { return this.mainWindow && !this.mainWindow.isDestroyed() ? this.mainWindow : null; }
+  public isVisible(): boolean { const win = this.getWindow(); return Boolean(win && win.isVisible() && !win.isMinimized()); }
   public isFocusedVisible(): boolean { const win = this.getWindow(); return Boolean(win && win.isVisible() && win.isFocused()); }
   public minimize(): void { this.getWindow()?.minimize(); }
   public updateIcon(status: GuardStatus): void { this.getWindow()?.setIcon(createWindowAppIcon(status)); }
@@ -80,6 +90,7 @@ export class MainWindowManager {
 
   public hideToTray(): void {
     this.deps.onEnsureTrayHealthyOnHide();
+    this.reportVisibility(false);
     const win = this.getWindow();
     if (!win) return;
     win.hide();
@@ -106,7 +117,7 @@ export class MainWindowManager {
     const isDark = themeMode === 'dark' || (themeMode === 'system' && nativeTheme.shouldUseDarkColors);
 
     const win = new BrowserWindow({
-      width: 616, height: 486, minWidth: 580, minHeight: 440, center: true, frame: false, transparent: false,
+      width: 616, height: 536, minWidth: 580, minHeight: 472, center: true, frame: false, transparent: false,
       backgroundColor: isDark ? '#1E1E1F' : '#F5F5F7', show: false, icon: createWindowAppIcon(this.deps.getSnapshot()?.status ?? 'unset'), title: 'AI 专线',
       webPreferences: { preload: getPreloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
     });
@@ -130,6 +141,7 @@ export class MainWindowManager {
     win.on('show', () => {
       this.mainWindowReadyToShow = true;
       this.clearDestroyTimer();
+      this.reportVisibility(true);
       const snap = this.deps.getSnapshot();
       if (snap && !win.isDestroyed()) win.webContents.send('guard:state-changed', snap);
       const skipAuto = suppressFirstShowAutoCheck || this.suppressAutoCheckWindows.has(win);
@@ -137,9 +149,21 @@ export class MainWindowManager {
       this.suppressAutoCheckWindows.delete(win);
       if (!skipAuto) this.deps.onWindowShownForUpdater();
     });
-    win.on('restore', () => { if (!this.suppressAutoCheckWindows.has(win)) this.deps.onWindowShownForUpdater(); });
+    win.on('hide', () => this.reportVisibility(false));
+    win.on('minimize', () => this.reportVisibility(false));
+    win.on('restore', () => {
+      this.reportVisibility(true);
+      if (!this.suppressAutoCheckWindows.has(win)) this.deps.onWindowShownForUpdater();
+    });
     win.on('close', (e) => { if (!this.deps.isQuitting() && this.deps.getConfigStore()?.get().closeToTray) { e.preventDefault(); this.hideToTray(); } });
-    win.on('closed', () => { this.clearDestroyTimer(); if (this.mainWindow === win) { this.mainWindow = null; this.mainWindowReadyToShow = false; } });
+    win.on('closed', () => {
+      this.clearDestroyTimer();
+      if (this.mainWindow === win) {
+        this.mainWindow = null;
+        this.mainWindowReadyToShow = false;
+        this.reportVisibility(false);
+      }
+    });
     return win;
   }
 

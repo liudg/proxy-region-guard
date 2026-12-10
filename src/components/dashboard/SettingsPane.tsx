@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, ChevronLeft, Copy, ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
+import { Check, ChevronLeft, Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import { AppConfig, AppStateSnapshot, ThemeMode } from '../../shared/types';
 import { FeedbackMessage, formatTime, SettingsSubTab } from './dashboardTypes';
 import { FeedbackBanner, PortAndExeSettings, SettingToggleRow } from './LauncherShared';
@@ -37,7 +37,6 @@ export interface SettingsPaneProps {
   onBrowseAgExePath: () => void;
   onCopyAgIp: () => void;
   onCopyAgProxyUrl: () => void;
-  onClearLogs: () => void;
   onOpenReleasePage: () => void;
   onCheckForUpdates: () => void;
   onDownloadUpdate: () => void;
@@ -59,10 +58,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   onBack, onSelectSubTab, onUpdateConfig, onUpdateClaudeConfig, onToggleForceIpv4,
   onChangeDedicatedPortInput, onSaveDedicatedPort, onClearClaudeExePath, onBrowseClaudeExePath,
   onChangeAgDedicatedPortInput, onSaveAgDedicatedPort, onClearAgExePath, onBrowseAgExePath,
-  onCopyAgIp, onCopyAgProxyUrl, onClearLogs, onOpenReleasePage, onCheckForUpdates,
+  onCopyAgIp, onCopyAgProxyUrl, onOpenReleasePage, onCheckForUpdates,
   onDownloadUpdate, onClickApplyUpdate, onConfirmApplyUpdate, onCancelUpdateConfirm,
 }) => {
-  const { config, updateState, claudeState, antigravityState: ag, logs } = state;
+  const { config, updateState, claudeState, antigravityState: ag } = state;
   const claudeExitIp = claudeState.lockedSessionIp || claudeState.nodeProbe?.claudeTraceIp || claudeState.nodeProbe?.ip;
   const agExitIp = ag.nodeProbe?.ip;
 
@@ -82,9 +81,6 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
           </button>
           <button type="button" className={`mac-seg-item ${subTab === 'paths' ? 'active' : ''}`} onClick={() => onSelectSubTab('paths')}>
             <span>路径与端口</span>
-          </button>
-          <button type="button" className={`mac-seg-item ${subTab === 'logs' ? 'active' : ''}`} onClick={() => onSelectSubTab('logs')}>
-            <span>记录{logs.length > 0 ? ` (${logs.length})` : ''}</span>
           </button>
         </div>
       </div>
@@ -265,31 +261,6 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               />
             </section>
           </div>
-        </div>
-      )}
-
-      {subTab === 'logs' && (
-        <div className="mac-section">
-          <div className="mac-logs-hdr">
-            <span className="mac-section-label">最近活动记录</span>
-            {logs.length > 0 && (
-              <button type="button" className="mac-link-btn danger" onClick={onClearLogs}>
-                <Trash2 size={12} /><span>清空</span>
-              </button>
-            )}
-          </div>
-          <section className="mac-group mac-logs-group">
-            {logs.length === 0 ? (
-              <div className="mac-logs-empty">暂无活动记录</div>
-            ) : (
-              logs.map((item) => (
-                <div key={item.id} className={`mac-row mac-log-row level-${item.level}`}>
-                  <span className="mac-log-msg">{item.message}</span>
-                  <span className="mac-log-time tnum">{formatTime(item.timestamp)}</span>
-                </div>
-              ))
-            )}
-          </section>
         </div>
       )}
     </div>

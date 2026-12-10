@@ -44,6 +44,7 @@ const mainWindows = new MainWindowManager({
   isQuitting: () => isQuitting,
   onWindowShownForUpdater: () => void updaterService?.notifyWindowShown(),
   onEnsureTrayHealthyOnHide: () => trayController?.ensureHealthyOnHideToTray(),
+  onVisibilityChanged: (visible) => coordinator?.setMainWindowVisible(visible),
 });
 
 function broadcastState(state: AppStateSnapshot): void {
@@ -115,6 +116,7 @@ if (!app.requestSingleInstanceLock()) {
       console.error('[GuardCoordinator Start Error]', err);
       coordinator.recordExternalLog('danger', `启动初期代理探测异常：${err instanceof Error ? err.message : String(err)}`);
     }
+    if (mainWindows.isVisible()) coordinator.setMainWindowVisible(true);
 
     setTimeout(() => {
       if (isQuitting || !configStore || !coordinator) return;

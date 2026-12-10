@@ -113,7 +113,7 @@ export const DashboardToolbar: React.FC<{
           type="button"
           className={`mac-btn-icon ${activeTab === 'settings' ? 'active' : ''}`}
           onClick={onToggleSettings}
-          title={activeTab === 'settings' ? '返回主界面' : '设置与运行记录'}
+          title={activeTab === 'settings' ? '返回主界面' : '设置'}
         >
           <Settings size={15} />
         </button>

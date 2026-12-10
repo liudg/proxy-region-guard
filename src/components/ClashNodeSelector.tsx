@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpDown, Check, Crosshair, Layers, Search, X } from 'lucide-react';
 import { buildNodeSearchText, getShortCountryNameZh, inferNodeCountryCode, matchesNodeSearchToken } from '../shared/countries';
-import { ClashProfileGroupOption, ClashProxyNodeOption, ClashRuntimeInfo } from '../shared/types';
+import { makeNodePickerQualityKey } from '../shared/nodeQuality';
+import { ClashProfileGroupOption, ClashProxyNodeOption, ClashRuntimeInfo, NodePickerQualityBadge, PrivateChannelId } from '../shared/types';
 import { CountryFlag } from './CountryFlag';
 
 export interface NodePickerSheetProps {
   open: boolean;
+  channel: PrivateChannelId;
   appLabel: string;
   appMode?: 'claude' | 'other';
   clashInfo: ClashRuntimeInfo;
+  nodeQualityIndex?: Record<string, NodePickerQualityBadge>;
   selectedNode: string | null;
   selectedProfileUid: string | null;
   boundProfileUid: string | null;
@@ -40,10 +43,20 @@ const SheetNodeRow = React.memo<{
   isSelected: boolean;
   isHighlighted: boolean;
   sortByDelay: boolean;
+  qualityBadge?: NodePickerQualityBadge;
   onChoose: (name: string, uid: string) => void;
-}>(({ item, appMode, groupUid, flatIdx, isSelected, isHighlighted, sortByDelay, onChoose }) => {
+}>(({ item, appMode, groupUid, flatIdx, isSelected, isHighlighted, sortByDelay, qualityBadge, onChoose }) => {
   const n = item.node, isDead = n.alive === false;
   const claudeUnsupported = appMode === 'claude' && Boolean(item.countryCode && CLAUDE_UNSUPPORTED_REGIONS.has(item.countryCode));
+  const qualityMeta = qualityBadge
+    ? qualityBadge.level === 'hopping'
+      ? { label: '反复跳 IP', cls: 'is-err', title: `近 ${qualityBadge.sampleCount} 次跳变 ${qualityBadge.ipChangeCount} 次 · ${qualityBadge.distinctIpCount} 个 IP` }
+      : qualityBadge.level === 'changed'
+      ? { label: '偶有变动', cls: 'is-warn', title: `近 ${qualityBadge.sampleCount} 次变动 ${qualityBadge.ipChangeCount} 次 · ${qualityBadge.distinctIpCount} 个 IP` }
+      : qualityBadge.level === 'stable'
+      ? { label: 'IP 稳定', cls: 'is-ok', title: `近 ${qualityBadge.sampleCount} 次出口 IP 保持一致` }
+      : null
+    : null;
   return (
     <div
       data-flat-idx={flatIdx}
@@ -54,6 +67,7 @@ const SheetNodeRow = React.memo<{
       <span className="sheet-node-name ellipsis" title={n.name}>{n.name}</span>
       <div className="sheet-node-meta">
         {claudeUnsupported && <span className="mac-pill-tag is-warn" title="Claude 官方通常不支持该地区">暂不支持</span>}
+        {qualityMeta && <span className={`mac-pill-tag ${qualityMeta.cls}`} title={qualityMeta.title}>{qualityMeta.label}</span>}
         {isDead ? (
           <span className="sheet-delay delay-timeout">超时</span>
         ) : n.delay && n.delay > 0 ? (
@@ -68,7 +82,7 @@ const SheetNodeRow = React.memo<{
 });
 
 export const NodePickerSheet: React.FC<NodePickerSheetProps> = React.memo(({
-  open, appLabel, appMode = 'other', clashInfo, selectedNode, selectedProfileUid,
+  open, channel, appLabel, appMode = 'other', clashInfo, nodeQualityIndex, selectedNode, selectedProfileUid,
   boundProfileUid, isSwitching, onSelectNode, onClose,
 }) => {
   const [profileFilter, setProfileFilter] = useState('__all__');
@@ -385,6 +399,7 @@ export const NodePickerSheet: React.FC<NodePickerSheetProps> = React.memo(({
                   {group.filteredNodes.map((item) => {
                     const flatIdx = ++runningFlatIdx;
                     const isSel = selectedNode === item.node.name && (!effectiveProfileUid || effectiveProfileUid === group.uid);
+                    const qualityBadge = nodeQualityIndex?.[makeNodePickerQualityKey(channel, group.uid, item.node.name)];
                     return (
                       <SheetNodeRow
                         key={`${group.uid}:::${item.node.name}`}
@@ -395,6 +410,7 @@ export const NodePickerSheet: React.FC<NodePickerSheetProps> = React.memo(({
                         isSelected={isSel}
                         isHighlighted={flatIdx === highlightIndex}
                         sortByDelay={sortByDelay}
+                        qualityBadge={qualityBadge}
                         onChoose={handleChooseItem}
                       />
                     );

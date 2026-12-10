@@ -130,6 +130,14 @@ export const StatusHeroCard: React.FC<{
                 {copiedIp ? <Check size={10} className="mac-ip-copied" /> : <Copy size={10} className="mac-ip-copy-icon" />}
               </button>
             )}
+            {model.hoppingIpAlert && (
+              <span
+                className="mac-pill-tag is-err"
+                title={`近 ${model.hoppingIpAlert.sampleCount} 次检测跳变 ${model.hoppingIpAlert.ipChangeCount} 次，共出现 ${model.hoppingIpAlert.distinctIpCount} 个不同出口 IP`}
+              >
+                反复跳 IP
+              </span>
+            )}
           </div>
           <div className="mac-status-title">{model.title}</div>
           <div className="mac-status-desc tnum">{model.description}</div>

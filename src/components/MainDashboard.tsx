@@ -1,6 +1,7 @@
 import React from 'react';
 import { RefreshCw } from 'lucide-react';
 import { NodePickerSheet } from './ClashNodeSelector';
+import { ActivityLogBar, ActivityLogSheet } from './dashboard/ActivityLogBar';
 import { AntigravityLauncherPane } from './dashboard/AntigravityLauncherPane';
 import { ClaudeLauncherPane } from './dashboard/ClaudeLauncherPane';
 import { DashboardToolbar } from './dashboard/DashboardHeader';
@@ -151,6 +152,7 @@ export const MainDashboard: React.FC = () => {
           <ClaudeLauncherPane
             state={state}
             isSwitchingNode={ctrl.isSwitchingNode}
+            isManualProbing={ctrl.isManualProbingClaude}
             isLaunchingClaude={ctrl.isLaunchingClaude}
             isRestartingKernel={ctrl.isRestartingKernel === 'claude'}
             isRefreshingCli={ctrl.isRefreshingCli}
@@ -159,8 +161,8 @@ export const MainDashboard: React.FC = () => {
             copiedClaudeIp={ctrl.copiedClaudeIp}
             claudeFeedback={ctrl.claudeFeedback}
             onState={ctrl.setState}
-            onOpenNodePicker={() => ctrl.setNodePickerChannel('claude')}
-            onProbeNode={() => void window.guardAPI.probeClaudeNode('手动重测线路').then(ctrl.setState).catch((e) => ctrl.notifyError(e, 'claude'))}
+            onOpenNodePicker={() => { ctrl.setLogsSheetOpen(false); ctrl.setNodePickerChannel('claude'); }}
+            onProbeNode={() => void ctrl.handleProbeClaudeNode()}
             onRestartKernel={() => void ctrl.handleRestartPrivateKernel('claude')}
             onCopyClaudeIp={ctrl.handleCopyClaudeIp}
             onSyncLocaleFromClaude={() => void ctrl.handleSyncLocaleFromClaude()}
@@ -176,6 +178,7 @@ export const MainDashboard: React.FC = () => {
           <AntigravityLauncherPane
             state={state}
             isSwitchingAgNode={ctrl.isSwitchingAgNode}
+            isManualProbing={ctrl.isManualProbingAg}
             isLaunchingAg={ctrl.isLaunchingAg}
             isRestartingKernel={ctrl.isRestartingKernel === 'antigravity'}
             isRefreshingCli={ctrl.isRefreshingCli}
@@ -183,8 +186,8 @@ export const MainDashboard: React.FC = () => {
             copiedAgIp={ctrl.copiedAgIp}
             agFeedback={ctrl.agFeedback}
             onState={ctrl.setState}
-            onOpenNodePicker={() => ctrl.setNodePickerChannel('antigravity')}
-            onProbeNode={() => void window.guardAPI.probeAntigravityNode().then(ctrl.setState).catch((e) => ctrl.notifyError(e, 'ag'))}
+            onOpenNodePicker={() => { ctrl.setLogsSheetOpen(false); ctrl.setNodePickerChannel('antigravity'); }}
+            onProbeNode={() => void ctrl.handleProbeAntigravityNode()}
             onRestartKernel={() => void ctrl.handleRestartPrivateKernel('antigravity')}
             onCopyAgIp={ctrl.handleCopyAgIp}
             onLaunch={ctrl.handleLaunchAntigravity}
@@ -229,7 +232,6 @@ export const MainDashboard: React.FC = () => {
             onBrowseAgExePath={() => void window.guardAPI.browseAntigravityExe().then(ctrl.setState).catch((e) => ctrl.notifyError(e, 'ag'))}
             onCopyAgIp={ctrl.handleCopyAgIp}
             onCopyAgProxyUrl={ctrl.handleCopyAgProxyUrl}
-            onClearLogs={() => void window.guardAPI.clearLogs().then(ctrl.setState).catch((e) => ctrl.notifyError(e, 'global'))}
             onOpenReleasePage={ctrl.handleOpenReleasePage}
             onCheckForUpdates={() => void ctrl.handleCheckForUpdates()}
             onDownloadUpdate={() => void ctrl.handleDownloadUpdate()}
@@ -240,11 +242,27 @@ export const MainDashboard: React.FC = () => {
         )}
       </main>
 
+      <ActivityLogBar
+        logs={state.logs}
+        hasUnreadWarning={ctrl.hasUnreadWarningLog}
+        isOpen={ctrl.logsSheetOpen}
+        onToggleOpen={ctrl.handleToggleLogsSheet}
+      />
+
+      <ActivityLogSheet
+        open={ctrl.logsSheetOpen}
+        logs={state.logs}
+        onClearLogs={() => void ctrl.handleClearLogs()}
+        onClose={() => ctrl.setLogsSheetOpen(false)}
+      />
+
       <NodePickerSheet
         open={ctrl.nodePickerChannel !== null}
+        channel={isClaudePicker ? 'claude' : 'antigravity'}
         appLabel={isClaudePicker ? 'Claude' : 'Antigravity'}
         appMode={isClaudePicker ? 'claude' : 'other'}
         clashInfo={state.clashInfo}
+        nodeQualityIndex={state.nodeQualityIndex}
         selectedNode={isClaudePicker ? config.selectedClashNode : config.antigravityClashNode}
         selectedProfileUid={isClaudePicker ? config.selectedClashProfileUid : config.antigravityClashProfileUid}
         boundProfileUid={isClaudePicker ? state.privateChannels.claude.profileUid : state.privateChannels.antigravity.profileUid}

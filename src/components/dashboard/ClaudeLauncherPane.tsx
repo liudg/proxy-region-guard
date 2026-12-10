@@ -8,10 +8,12 @@ import { PrivateKernelStatus } from '../PrivateKernelStatus';
 import { FeedbackMessage } from './dashboardTypes';
 import { ClashPrerequisiteNotices, CliStatusBadge, FeedbackBanner, StatusHeroCard } from './LauncherShared';
 import { buildClaudeHeroModel } from './launcherStatusModel';
+import { NodeQualityRow } from './NodeQualityRow';
 
 export interface ClaudeLauncherPaneProps {
   state: AppStateSnapshot;
   isSwitchingNode: boolean;
+  isManualProbing: boolean;
   isLaunchingClaude: boolean;
   isRestartingKernel: boolean;
   isRefreshingCli: boolean;
@@ -33,7 +35,7 @@ export interface ClaudeLauncherPaneProps {
 }
 
 export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
-  state, isSwitchingNode, isLaunchingClaude, isRestartingKernel, isRefreshingCli, isUpdatingCli,
+  state, isSwitchingNode, isManualProbing, isLaunchingClaude, isRestartingKernel, isRefreshingCli, isUpdatingCli,
   isActionBusy, copiedClaudeIp, claudeFeedback, onState, onOpenNodePicker, onProbeNode,
   onRestartKernel, onCopyClaudeIp, onSyncLocaleFromClaude, onLaunchClaude, onTerminateClaude,
   onRefreshCliState, onToggleClaudeCli, onOpenPathSettings,
@@ -43,6 +45,7 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
   const desktopInstalled = Boolean(claudeState.detectedExePath || claudeState.desktopRunning);
   const nodeFlagCode = claudeState.proxyCountryCode || (config.selectedClashNode ? inferNodeCountryCode(config.selectedClashNode) : null);
   const heroModel = buildClaudeHeroModel(state, { isSwitchingNode });
+  const showLineRefreshing = isManualProbing || (!claudeState.nodeProbe && claudeState.isProbingNode);
 
   let heroAction: React.ReactNode = null;
   switch (heroModel.actionKind) {
@@ -212,17 +215,19 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
                 <>
                   {nodeFlagCode && <CountryFlag code={nodeFlagCode} size="sm" />}
                   <span className="mac-line-name ellipsis" title={config.selectedClashNode}>{config.selectedClashNode}</span>
-                  {claudeState.nodeProbe && (
+                  {showLineRefreshing ? (
+                    <span className="mac-line-latency is-probing">检测中…</span>
+                  ) : claudeState.nodeProbe ? (
                     <span className="mac-line-latency tnum">{claudeState.nodeProbe.latencyMs} ms</span>
-                  )}
+                  ) : null}
                   <button
                     type="button"
-                    className="mac-btn-icon mac-btn-icon-sm"
-                    disabled={claudeState.isProbingNode || isSwitchingNode}
-                    title="重新检测线路"
+                    className={`mac-btn-icon mac-btn-icon-sm ${showLineRefreshing ? 'is-probing' : ''}`}
+                    disabled={isManualProbing || isSwitchingNode}
+                    title={showLineRefreshing ? '正在检测线路…' : '重新检测线路'}
                     onClick={(e) => { e.stopPropagation(); onProbeNode(); }}
                   >
-                    <RefreshCw size={12} className={claudeState.isProbingNode ? 'spin' : ''} />
+                    <RefreshCw size={12} className={showLineRefreshing ? 'spin' : ''} />
                   </button>
                 </>
               ) : (
@@ -231,6 +236,15 @@ export const ClaudeLauncherPane: React.FC<ClaudeLauncherPaneProps> = ({
               <ChevronRight size={14} className="mac-chevron" />
             </div>
           </div>
+
+          {config.selectedClashNode && (
+            <NodeQualityRow
+              channel="claude"
+              quality={claudeState.nodeQuality}
+              heartbeatIntervalSec={config.heartbeatIntervalSec}
+              lockExitIpEnabled={config.claudeLockExitIp}
+            />
+          )}
 
           <div className="mac-row">
             <div className="mac-row-copy">

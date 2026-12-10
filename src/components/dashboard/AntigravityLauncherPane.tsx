@@ -8,10 +8,12 @@ import { PrivateKernelStatus } from '../PrivateKernelStatus';
 import { FeedbackMessage } from './dashboardTypes';
 import { ClashPrerequisiteNotices, CliStatusBadge, FeedbackBanner, StatusHeroCard } from './LauncherShared';
 import { buildAntigravityHeroModel } from './launcherStatusModel';
+import { NodeQualityRow } from './NodeQualityRow';
 
 export interface AntigravityLauncherPaneProps {
   state: AppStateSnapshot;
   isSwitchingAgNode: boolean;
+  isManualProbing: boolean;
   isLaunchingAg: boolean;
   isRestartingKernel: boolean;
   isRefreshingCli: boolean;
@@ -32,7 +34,7 @@ export interface AntigravityLauncherPaneProps {
 }
 
 export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = ({
-  state, isSwitchingAgNode, isLaunchingAg, isRestartingKernel, isRefreshingCli, isUpdatingCli,
+  state, isSwitchingAgNode, isManualProbing, isLaunchingAg, isRestartingKernel, isRefreshingCli, isUpdatingCli,
   copiedAgIp, agFeedback, onState, onOpenNodePicker, onProbeNode, onRestartKernel, onCopyAgIp,
   onLaunch, onRiskyLaunch, onTerminate, onRefreshCliState, onToggleAntigravityCli, onOpenPathSettings,
 }) => {
@@ -44,6 +46,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
   const installed = Boolean(ag.detectedExePath || ag.running);
   const nodeFlagCode = probe?.countryCode || (config.antigravityClashNode ? inferNodeCountryCode(config.antigravityClashNode) : null);
   const heroModel = buildAntigravityHeroModel(state, { isSwitchingNode: isSwitchingAgNode });
+  const showLineRefreshing = isManualProbing || (!probe && ag.isProbingNode);
 
   let heroAction: React.ReactNode = null;
   switch (heroModel.actionKind) {
@@ -248,15 +251,19 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                 <>
                   {nodeFlagCode && <CountryFlag code={nodeFlagCode} size="sm" />}
                   <span className="mac-line-name ellipsis" title={config.antigravityClashNode}>{config.antigravityClashNode}</span>
-                  {probe && <span className="mac-line-latency tnum">{probe.latencyMs} ms</span>}
+                  {showLineRefreshing ? (
+                    <span className="mac-line-latency is-probing">检测中…</span>
+                  ) : probe ? (
+                    <span className="mac-line-latency tnum">{probe.latencyMs} ms</span>
+                  ) : null}
                   <button
                     type="button"
-                    className="mac-btn-icon mac-btn-icon-sm"
-                    disabled={ag.isProbingNode || isSwitchingAgNode}
-                    title="重新检测线路"
+                    className={`mac-btn-icon mac-btn-icon-sm ${showLineRefreshing ? 'is-probing' : ''}`}
+                    disabled={isManualProbing || isSwitchingAgNode}
+                    title={showLineRefreshing ? '正在检测线路…' : '重新检测线路'}
                     onClick={(e) => { e.stopPropagation(); onProbeNode(); }}
                   >
-                    <RefreshCw size={12} className={ag.isProbingNode ? 'spin' : ''} />
+                    <RefreshCw size={12} className={showLineRefreshing ? 'spin' : ''} />
                   </button>
                 </>
               ) : (
@@ -265,6 +272,14 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
               <ChevronRight size={14} className="mac-chevron" />
             </div>
           </div>
+
+          {config.antigravityClashNode && (
+            <NodeQualityRow
+              channel="antigravity"
+              quality={ag.nodeQuality}
+              heartbeatIntervalSec={config.heartbeatIntervalSec}
+            />
+          )}
 
           <div className="mac-row">
             <div className="mac-row-copy">

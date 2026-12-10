@@ -14,9 +14,10 @@ import { SocksProxyAgent } from 'socks-proxy-agent';
 import { ClashMonitor, MihomoEndpoint, mihomoRequest, NodeSnapshot } from '../electron/clash';
 import { allocateFreeLoopbackPort, isDualLoopbackPortBindable, isLoopbackUdpPortBindable, PrivateKernel, PrivateProxyService, verifyCore } from '../electron/kernel';
 import { requestTextViaProxy } from '../electron/net';
-import { ConfigStore } from '../electron/system';
+import { ConfigStore, NodeQualityStore } from '../electron/system';
 import { createStatusTrayIcon, createWindowAppIcon } from '../electron/ui';
 import { signUpdateManifest, verifyUpdateManifestSignature } from '../electron/updater';
+import { makeNodePickerQualityKey, NODE_QUALITY_TTL_MS, summarizeNodeQuality } from '../src/shared/nodeQuality';
 import { getTargetServiceVerificationError, isValidIpAddress } from '../src/shared/probeValidation';
 import { isWindowsLocaleMatchingCountry } from '../src/shared/timezones';
 import { AppStateSnapshot } from '../src/shared/types';
@@ -134,7 +135,92 @@ async function run(): Promise<void> {
   assert.equal(clTzBlocked.tone, 'warn');
   assert.equal(clTzBlocked.actionKind, 'align-tz');
   assert.match(clTzBlocked.badgeText, /不可启动/);
-  console.log('通过：端口冲突配置拒绝保存，地区与目标服务校验及状态展示模型保持准确');
+
+  // 节点质量滑窗判定、本地持久化、指纹变更重置、7 天过期、损坏文件告警与 Hero 跳 IP 提醒回归
+  const nowTs = Date.now();
+  const s1 = summarizeNodeQuality([{ ip: '103.214.88.12', checkedAt: nowTs - 30000, latencyMs: 120 }], nowTs);
+  assert.equal(s1.level, 'sampling');
+  assert.equal(s1.sampleCount, 1);
+  const s3 = summarizeNodeQuality([
+    { ip: '103.214.88.12', checkedAt: nowTs - 45000, latencyMs: 110 },
+    { ip: '103.214.88.12', checkedAt: nowTs - 30000, latencyMs: 130 },
+    { ip: '103.214.88.12', checkedAt: nowTs - 15000, latencyMs: 120 },
+  ], nowTs);
+  assert.equal(s3.level, 'stable');
+  assert.equal(s3.distinctIpCount, 1);
+  assert.equal(s3.ipChangeCount, 0);
+  assert.equal(s3.avgLatencyMs, 120);
+  const sChanged = summarizeNodeQuality([
+    { ip: '103.214.88.12', checkedAt: nowTs - 30000, latencyMs: 110 },
+    { ip: '45.134.12.71', checkedAt: nowTs - 15000, latencyMs: 140 },
+  ], nowTs);
+  assert.equal(sChanged.level, 'changed');
+  assert.equal(sChanged.ipChangeCount, 1);
+  const sHopping = summarizeNodeQuality([
+    { ip: '103.214.88.12', checkedAt: nowTs - 45000, latencyMs: 110 },
+    { ip: '45.134.12.71', checkedAt: nowTs - 30000, latencyMs: 140 },
+    { ip: '103.214.88.12', checkedAt: nowTs - 15000, latencyMs: 125 },
+  ], nowTs);
+  assert.equal(sHopping.level, 'hopping');
+  assert.equal(sHopping.distinctIpCount, 2);
+  assert.equal(sHopping.ipChangeCount, 2);
+
+  // 连续 10 次同 IP 滚出旧跳变后应恢复 stable
+  const recoveredSamples = [
+    { ip: '45.134.12.71', checkedAt: nowTs - 120000, latencyMs: 200 },
+    { ip: '103.214.88.12', checkedAt: nowTs - 110000, latencyMs: 150 },
+    ...Array.from({ length: 10 }, (_, idx) => ({ ip: '103.214.88.12', checkedAt: nowTs - (10 - idx) * 5000, latencyMs: 100 })),
+  ];
+  assert.equal(summarizeNodeQuality(recoveredSamples, nowTs).level, 'stable');
+
+  const qualityFile = path.join(root, 'node-quality-test.json');
+  const qStore = new NodeQualityStore({ filePath: qualityFile });
+  qStore.recordSample({ channel: 'claude', profileUid: 'p1', nodeName: 'JP-01', ipv4Only: true, fingerprint: 'fp-1', ip: '103.214.88.12', latencyMs: 100, checkedAt: nowTs - 45000 });
+  qStore.recordSample({ channel: 'claude', profileUid: 'p1', nodeName: 'JP-01', ipv4Only: true, fingerprint: 'fp-1', ip: '45.134.12.71', latencyMs: 120, checkedAt: nowTs - 30000 });
+  const hopRes = qStore.recordSample({ channel: 'claude', profileUid: 'p1', nodeName: 'JP-01', ipv4Only: true, fingerprint: 'fp-1', ip: '103.214.88.12', latencyMs: 110, checkedAt: nowTs - 15000 });
+  assert.equal(hopRes?.previousLevel, 'changed');
+  assert.equal(hopRes?.summary.level, 'hopping');
+  qStore.recordSample({ channel: 'antigravity', profileUid: 'p1', nodeName: 'JP-03', ipv4Only: false, fingerprint: 'fp-ag', ip: '103.88.14.21', latencyMs: 80, checkedAt: nowTs - NODE_QUALITY_TTL_MS - 1000 });
+  for (let i = 0; i < 3; i++) {
+    qStore.recordSample({ channel: 'antigravity', profileUid: 'p1', nodeName: 'JP-03', ipv4Only: false, fingerprint: 'fp-ag', ip: '103.88.14.21', latencyMs: 85, checkedAt: nowTs - (3 - i) * 5000 });
+  }
+  qStore.dispose();
+
+  const qReloaded = new NodeQualityStore({ filePath: qualityFile });
+  const reloadedClaude = qReloaded.getSummary('claude', 'p1', 'JP-01', true, 'fp-1', nowTs);
+  assert.equal(reloadedClaude?.level, 'hopping');
+  assert.equal(reloadedClaude?.ipChangeCount, 2);
+  // 节点配置指纹变更后自动失效旧质量记录
+  assert.equal(qReloaded.getSummary('claude', 'p1', 'JP-01', true, 'fp-2', nowTs)?.sampleCount, 0);
+  const pickerIdx = qReloaded.buildPickerIndex(true, nowTs);
+  assert.equal(pickerIdx[makeNodePickerQualityKey('claude', 'p1', 'JP-01')]?.level, 'hopping');
+  assert.equal(pickerIdx[makeNodePickerQualityKey('antigravity', 'p1', 'JP-03')]?.level, 'stable');
+  assert.equal(qReloaded.buildPickerIndex(false, nowTs)[makeNodePickerQualityKey('claude', 'p1', 'JP-01')], undefined);
+
+  const corruptFile = path.join(root, 'node-quality-corrupt.json');
+  fs.writeFileSync(corruptFile, '{bad-json', 'utf8');
+  const warnings: string[] = [];
+  new NodeQualityStore({ filePath: corruptFile, onWarning: (m) => warnings.push(m) });
+  assert.equal(warnings.length, 1);
+
+  const clHopHero = buildClaudeHeroModel({
+    ...baseUiSnap,
+    claudeState: { ...baseUiSnap.claudeState, nodeQuality: sHopping },
+  }, { isSwitchingNode: false });
+  assert.equal(clHopHero.tone, 'ok');
+  assert.equal(clHopHero.actionKind, 'launch-ready');
+  assert.equal(clHopHero.hoppingIpAlert?.ipChangeCount, 2);
+  const agHopHero = buildAntigravityHeroModel({
+    ...baseUiSnap,
+    antigravityState: {
+      ...baseUiSnap.antigravityState,
+      nodeProbe: { ...baseUiSnap.antigravityState.nodeProbe!, googleCountryCode: 'JP', googleCountryName: '日本', googleAiSupported: true, regionMismatchDetail: null },
+      nodeQuality: sHopping,
+    },
+  }, { isSwitchingNode: false });
+  assert.equal(agHopHero.tone, 'ok');
+  assert.equal(agHopHero.hoppingIpAlert?.distinctIpCount, 2);
+  console.log('通过：端口冲突配置拒绝保存，地区与目标服务校验、节点质量持久化与状态展示模型保持准确');
 
   const fixture = path.join(root, 'subscriptions'), name = '本地真实转发,#🙂', sourceFile = path.join(fixture, 'profiles', 'local.yaml');
   const source = { proxies: [{ name, type: 'direct', udp: true }], dns: { 'proxy-server-nameserver': ['223.5.5.5'] } };

@@ -3,6 +3,40 @@ export type PrivateChannelId = 'claude' | 'antigravity';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type UpdateStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'downloaded' | 'applying' | 'error';
 export type UpdateDeliveryMode = 'asar' | 'full-zip';
+export type NodeQualityLevel = 'sampling' | 'stable' | 'changed' | 'hopping';
+
+export interface NodeQualitySample {
+  ip: string;
+  checkedAt: number;
+  latencyMs: number;
+  splitExitIp?: string;
+}
+
+export interface NodeQualityIpStat {
+  ip: string;
+  count: number;
+  lastSeenAt: number;
+}
+
+export interface NodeQualitySummary {
+  level: NodeQualityLevel;
+  sampleCount: number;
+  distinctIpCount: number;
+  ipChangeCount: number;
+  avgLatencyMs: number | null;
+  lastCheckedAt: number | null;
+  hasSplitExit: boolean;
+  samples: NodeQualitySample[];
+  ipStats: NodeQualityIpStat[];
+}
+
+export interface NodePickerQualityBadge {
+  level: NodeQualityLevel;
+  sampleCount: number;
+  distinctIpCount: number;
+  ipChangeCount: number;
+  lastCheckedAt: number;
+}
 
 export interface AppConfig {
   themeMode: ThemeMode;
@@ -78,6 +112,7 @@ export interface ClaudeRuntimeState {
   threeWayMatched: boolean; proxyCountryCode: string | null; proxyCountryName: string | null;
   winRegionMatched: boolean; winTimeZoneMatched: boolean; isProbingNode: boolean; nodeProbe: ProbeResult | null; nodeProbeError: string | null;
   verificationFailure: ClaudeVerificationFailure | null; lastVerificationSuccessAt: number | null; lockedSessionIp: string | null;
+  nodeQuality?: NodeQualitySummary | null;
 }
 
 export interface AntigravityRuntimeState {
@@ -85,6 +120,7 @@ export interface AntigravityRuntimeState {
   running: boolean; uiProcessCount: number; languageServerCount: number; totalProcessCount: number; cliSessionCount: number;
   proxiedSession: boolean; canLaunch: boolean; launchHint: string | null;
   isProbingNode: boolean; nodeProbe: ProbeResult | null; nodeProbeError: string | null;
+  nodeQuality?: NodeQualitySummary | null;
 }
 
 export interface CliCommandStatusItem {
@@ -123,6 +159,7 @@ export interface AppStateSnapshot {
   status: GuardStatus; isSyncingLocale: boolean; config: AppConfig; winLocale: WindowsLocaleState; clashInfo: ClashRuntimeInfo;
   privateChannels: Record<PrivateChannelId, PrivateChannelState>; claudeState: ClaudeRuntimeState; antigravityState: AntigravityRuntimeState;
   cliState: CliProtectionState; updateState: UpdateStateSnapshot; geoDbSource: string; logs: GuardEventLog[];
+  nodeQualityIndex?: Record<string, NodePickerQualityBadge>;
 }
 
 export interface ActionStateResult { ok: boolean; message: string; state: AppStateSnapshot; }
