@@ -30,6 +30,7 @@ export interface ClaudeSessionSupervisorHost {
   desktopHelperPids: number[];
   desktopAuthorized: boolean;
   unmanagedCliPids: Array<PidKillTarget & { label: string }>;
+  desktopEmbeddedCliPids: number[];
   running: boolean;
   processCount: number;
   authorizedSession: boolean;
@@ -60,7 +61,7 @@ export interface ClaudeSessionSupervisorHost {
 function inspectClaudeForHost(
   ctx: GuardRuntimeContext,
   cfg: AppConfig,
-  opts: { authorized?: boolean; scanNodeUnmanagedCli?: boolean; forceFresh?: boolean } = {}
+  opts: { authorized?: boolean; desktopAuthorized?: boolean; scanNodeUnmanagedCli?: boolean; forceFresh?: boolean } = {}
 ) {
   return inspectClaudeProcesses({
     shimsDir: ctx.cliShims.getShimsDir(),
@@ -68,6 +69,7 @@ function inspectClaudeForHost(
     customDesktopExePath: cfg.claudeExePath,
     scanNodeUnmanagedCli: opts.scanNodeUnmanagedCli,
     forceFresh: opts.forceFresh,
+    desktopSessionAuthorized: opts.authorized !== false && opts.desktopAuthorized === true,
   });
 }
 
@@ -150,7 +152,7 @@ export async function executeAuthorizedClaudeLaunch(host: ClaudeSessionSuperviso
   let afterDesktopPids: number[] = [];
   while (Date.now() < host.launchGraceUntil) {
     await sleep(200);
-    const inspected = await inspectClaudeForHost(host.ctx, cfg, { forceFresh: true });
+    const inspected = await inspectClaudeForHost(host.ctx, cfg, { forceFresh: true, desktopAuthorized: host.desktopAuthorized });
     if (inspected.desktopRunning) { afterDesktopPids = inspected.desktopUiPids; break; }
   }
   host.desktopRunning = afterDesktopPids.length > 0;
@@ -185,17 +187,18 @@ export async function runClaudeExclusiveWatchTick(host: ClaudeSessionSupervisorH
     let desktopUiTargetsNow: PidKillTarget[] = host.desktopPids.map((pid) => ({
       pid, label: 'Claude Desktop (外部未授权)', expectedImageNames: ['claude.exe', 'claude-desktop.exe'],
     }));
-    let desktopHelpersNow = host.desktopHelperPids, unmanagedCliNow = host.unmanagedCliPids;
+    let desktopHelpersNow = host.desktopHelperPids, unmanagedCliNow = host.unmanagedCliPids, desktopEmbeddedNow = host.desktopEmbeddedCliPids;
     let lookupFailedNow = false, inspectionSucceeded = false;
 
     const runFullInspect = async () => {
       host.fastCheckTicks = 0;
-      const inspected = await inspectClaudeForHost(host.ctx, cfg, { scanNodeUnmanagedCli: true });
+      const inspected = await inspectClaudeForHost(host.ctx, cfg, { scanNodeUnmanagedCli: true, desktopAuthorized: host.desktopAuthorized });
       desktopRunningNow = inspected.desktopRunning;
       desktopPidsNow = inspected.desktopUiPids;
       desktopUiTargetsNow = inspected.desktopUiTargets;
       desktopHelpersNow = inspected.desktopHelperPids;
       unmanagedCliNow = inspected.unmanagedCliPids;
+      desktopEmbeddedNow = inspected.desktopEmbeddedCliPids;
       lookupFailedNow = Boolean(inspected.lookupFailed);
       inspectionSucceeded = true;
     };
@@ -218,6 +221,7 @@ export async function runClaudeExclusiveWatchTick(host: ClaudeSessionSupervisorH
       host.desktopPids = desktopPidsNow;
       host.desktopHelperPids = desktopHelpersNow;
       host.unmanagedCliPids = unmanagedCliNow;
+      host.desktopEmbeddedCliPids = desktopEmbeddedNow;
     }
     if (!host.running) host.clearVerificationRecovery();
 
@@ -301,6 +305,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   public desktopHelperPids: number[] = [];
   public desktopAuthorized = false;
   public unmanagedCliPids: Array<PidKillTarget & { label: string }> = [];
+  public desktopEmbeddedCliPids: number[] = [];
   public sessionInitialIp: string | null = null;
   public fastCheckTicks = 0;
   public externalBaselinePending = false;
@@ -611,6 +616,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     this.desktopProcessCount = proc.count;
     this.desktopPids = proc.pids;
     this.unmanagedCliPids = proc.unmanagedCliPids ? [...proc.unmanagedCliPids] : [];
+    this.desktopEmbeddedCliPids = [];
   }
 
   public beginStartupExternalBaselineIfNeeded(cfg: AppConfig): void {
@@ -628,12 +634,13 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
   }
 
   public async refreshLiveProcessState(): Promise<void> {
-    const inspected = await inspectClaudeForHost(this.ctx, this.ctx.configStore.get(), { scanNodeUnmanagedCli: true, forceFresh: true });
+    const inspected = await inspectClaudeForHost(this.ctx, this.ctx.configStore.get(), { scanNodeUnmanagedCli: true, forceFresh: true, desktopAuthorized: this.desktopAuthorized });
     this.desktopRunning = inspected.desktopRunning;
     this.desktopProcessCount = inspected.desktopUiPids.length;
     this.desktopPids = inspected.desktopUiPids;
     this.desktopHelperPids = inspected.desktopHelperPids;
     this.unmanagedCliPids = inspected.unmanagedCliPids;
+    this.desktopEmbeddedCliPids = inspected.desktopEmbeddedCliPids;
     this.fastCheckTicks = 0;
   }
 
@@ -1114,7 +1121,7 @@ export class ClaudeGuardController implements ClaudeSessionSupervisorHost {
     this.bumpRoutingEpoch('应用已停止');
     this.abortActiveProbe('应用已停止');
     this.verificationRecovery.clear();
-    const desktopPidsAtExit = [...this.desktopPids], unmanagedPidsAtExit = this.unmanagedCliPids.map((p) => p.pid);
+    const desktopPidsAtExit = [...this.desktopPids], unmanagedPidsAtExit = [...this.unmanagedCliPids.map((p) => p.pid), ...this.desktopEmbeddedCliPids];
     const shouldKillClaudeOnExit = this.exitKillPending || (wasStarted && (this.running || this.authorizedSession || unmanagedPidsAtExit.length > 0 || this.ctx.configStore.get().claudeExclusiveGuard));
     this.exitKillPending = false;
     this.desktopAuthorized = false;

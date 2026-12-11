@@ -25,6 +25,14 @@ const NODE_FLAGS_WITH_SEPARATE_VALUE = new Set(
 const NODE_INLINE_EVAL_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
 const CLI_INSTALL_MARKERS = ['\\.local\\bin\\', '\\claude-code\\', '\\npm\\', '\\pnpm\\', '\\bun\\', '\\scoop\\', '\\.vscode\\extensions\\', '\\.antigravity\\extensions\\', '\\.cursor\\extensions\\'];
 const DESKTOP_MARKERS = ['\\anthropicclaude\\', '\\windowsapps\\claude_', '\\programs\\claude\\'];
+// Claude Desktop 自动下载的内置 Claude Code 内核：MSIX 版位于 %LOCALAPPDATA%\Claude-Data\claude_<发布者哈希>\claude-code\<版本>\<哈希>\claude.exe，
+// Squirrel 版位于 %APPDATA%\Claude\claude-code\<版本>\claude.exe（路径已统一为小写反斜杠）
+const DESKTOP_EMBEDDED_CLAUDE_CODE_REGEX = /\\(?:claude-data\\claude_[a-z0-9]+|claude)\\claude-code\\\d+\.\d+\.\d+[^\\]*\\(?:[0-9a-f]{6,64}\\)?claude\.exe$/;
+
+export function isDesktopEmbeddedClaudeCodePath(executablePath: string): boolean {
+  const lower = canonicalizeWinFsPathLower(executablePath || '');
+  return Boolean(lower) && DESKTOP_EMBEDDED_CLAUDE_CODE_REGEX.test(lower);
+}
 
 export function tokenizeWinCommandLine(commandLine: string): string[] {
   const tokens: string[] = [], s = commandLine.trim(), n = s.length;
@@ -183,6 +191,7 @@ export interface ClaudeProcessInspection {
   desktopUiTargets: PidKillTarget[];
   desktopHelperPids: number[];
   unmanagedCliPids: Array<PidKillTarget & { label: string }>;
+  desktopEmbeddedCliPids: number[];
   lookupFailed?: boolean;
 }
 
@@ -192,10 +201,12 @@ export interface InspectClaudeProcessesOptions {
   customDesktopExePath?: string;
   scanNodeUnmanagedCli?: boolean;
   forceFresh?: boolean;
+  /** 仅当卫士已校验放行当前 Claude Desktop 会话时为 true：其直接拉起的内置 Claude Code 内核随桌面会话受管 */
+  desktopSessionAuthorized?: boolean;
 }
 
 export async function inspectClaudeProcesses(options: InspectClaudeProcessesOptions = {}): Promise<ClaudeProcessInspection> {
-  if (process.platform !== 'win32') return { desktopRunning: false, desktopUiPids: [], desktopUiTargets: [], desktopHelperPids: [], unmanagedCliPids: [] };
+  if (process.platform !== 'win32') return { desktopRunning: false, desktopUiPids: [], desktopUiTargets: [], desktopHelperPids: [], unmanagedCliPids: [], desktopEmbeddedCliPids: [] };
   const testScopeRoot = getIsolatedTestProcessScopeRoot(), procs = await listRunningProcesses(Boolean(options.forceFresh));
   const livePidSet = new Set<number>();
   for (const p of procs) {
@@ -283,6 +294,7 @@ export async function inspectClaudeProcesses(options: InspectClaudeProcessesOpti
   };
 
   const desktopUiPids: number[] = [], desktopUiTargets: PidKillTarget[] = [], unmanagedCliPids: Array<PidKillTarget & { label: string }> = [];
+  const embeddedCandidates: Array<{ target: PidKillTarget & { label: string }; info: CachedProcessIdentity }> = [];
   for (const item of candidates) {
     if (isAuthorizedAncestor(item.pid)) continue;
     const info = pidIdentityCache.get(item.pid);
@@ -300,12 +312,43 @@ export async function inspectClaudeProcesses(options: InspectClaudeProcessesOpti
       if (isLikelyClaudeDesktopProcess(info, customNorm, customBase)) {
         desktopUiPids.push(item.pid);
         desktopUiTargets.push({ ...targetMeta, label: 'Claude.exe' });
+      } else if (item.imageLower === 'claude.exe' && isDesktopEmbeddedClaudeCodePath(info.executablePath)) {
+        embeddedCandidates.push({ target: { ...targetMeta, label: `${item.imageLower} (未受管 Claude Desktop 内置 Claude Code)` }, info });
       } else unmanagedCliPids.push({ ...targetMeta, label: `${item.imageLower} (未受管 CLI)` });
     } else if (info.commandLine && isClaudeCodeRuntimeCommandLine(info.commandLine)) {
       unmanagedCliPids.push({ ...targetMeta, label: `${item.imageLower} (未受管 claude-code)` });
     }
   }
-  return { desktopRunning: desktopUiPids.length > 0, desktopUiPids, desktopUiTargets, desktopHelperPids, unmanagedCliPids, lookupFailed };
+  const desktopEmbeddedCliPids = resolveDesktopEmbeddedCliPids(embeddedCandidates, desktopUiPids, Boolean(options.desktopSessionAuthorized));
+  for (const { target } of embeddedCandidates) if (!desktopEmbeddedCliPids.includes(target.pid)) unmanagedCliPids.push(target);
+  return { desktopRunning: desktopUiPids.length > 0, desktopUiPids, desktopUiTargets, desktopHelperPids, unmanagedCliPids, desktopEmbeddedCliPids, lookupFailed };
+}
+
+/**
+ * 内置 Claude Code 内核仅在同时满足以下条件时随已授权桌面会话受管，否则一律按未受管 CLI 处置：
+ * 1) 卫士已校验放行当前桌面会话；2) 可执行文件位于桌面端内置 claude-code 版本目录；
+ * 3) 直接父进程是本轮核验通过的桌面主/子进程（或已受管的内置内核），且父进程创建时间不晚于自身（防 PID 复用）。
+ */
+function resolveDesktopEmbeddedCliPids(
+  embedded: ReadonlyArray<{ target: PidKillTarget; info: CachedProcessIdentity }>,
+  desktopUiPids: readonly number[],
+  desktopSessionAuthorized: boolean
+): number[] {
+  if (!desktopSessionAuthorized || embedded.length === 0 || desktopUiPids.length === 0) return [];
+  const trustedParents = new Set<number>(desktopUiPids), accepted: number[] = [];
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const { target, info } of embedded) {
+      if (trustedParents.has(target.pid) || info.creationTimeMs <= 0 || !trustedParents.has(info.parentPid)) continue;
+      const parentCreated = pidIdentityCache.get(info.parentPid)?.creationTimeMs ?? 0;
+      if (parentCreated <= 0 || parentCreated > info.creationTimeMs) continue;
+      trustedParents.add(target.pid);
+      accepted.push(target.pid);
+      progressed = true;
+    }
+  }
+  return accepted;
 }
 
 export async function countRunningClaudeProcesses(forceFresh = false, customDesktopExePath?: string) {

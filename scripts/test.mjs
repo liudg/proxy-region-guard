@@ -69,7 +69,7 @@ try {
   const singleMode = Boolean(process.argv[2]);
   const entries = singleMode
     ? [process.argv[2]]
-    : ['tests/regression.ts', 'tests/proxyConsensus.ts', 'tests/cliProtectionIntegration.ts', 'tests/updaterIntegration.ts', 'tests/claudeVerificationRecovery.ts', 'tests/appIdentity.ts'];
+    : ['tests/regression.ts', 'tests/proxyConsensus.ts', 'tests/cliProtectionIntegration.ts', 'tests/updaterIntegration.ts', 'tests/claudeVerificationRecovery.ts', 'tests/appIdentity.ts', 'tests/claudeDesktopEmbeddedCli.ts'];
 
   const updaterApp = path.join(directory, 'updater-app.cjs');
   const testTlsCertPath = path.join(directory, 'test-tls-ca.pem'), testTlsKeyPath = path.join(directory, 'test-tls-key.pem');
