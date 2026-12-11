@@ -1,6 +1,6 @@
 {
   "name": "proxy-region-guard",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "minNativeShellVersion": "2.1.0",
   "description": "AI 专线 - Claude 与 Antigravity 专属线路与区域管理",
   "main": "dist-electron/main.js",
