@@ -34,7 +34,7 @@ const sections = [
   fixes.length ? '### 🐛 问题修复与优化\n' + fixes.map((s) => `- ${s}`).join('\n') : '',
   others.length ? '### 🔧 其他变更\n' + others.map((s) => `- ${s}`).join('\n') : '',
 ].filter(Boolean);
-if (!sections.length) sections.push('- 常规稳定性维护与离线 GeoIP 数据库同步更新');
+if (!sections.length) sections.push('- 常规稳定性维护与安全优化');
 
 fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
 fs.writeFileSync(path.resolve(outPath), sections.join('\n\n') + '\n', 'utf-8');

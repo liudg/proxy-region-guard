@@ -71,7 +71,6 @@ if (!app.requestSingleInstanceLock()) {
     const appRoot = app.getAppPath();
     configStore = new ConfigStore();
     geoIpService = new GeoIpService();
-    await geoIpService.init(appRoot);
 
     clashMonitor = new ClashMonitor();
     privateProxies = new PrivateProxyService(

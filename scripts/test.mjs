@@ -79,7 +79,7 @@ try {
     build({ entryPoints: ['tests/updaterApp.ts'], outfile: updaterApp, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] }),
     ...(anyNeedsTls ? [(async () => {
       const { certPem, keyPem } = generateSelfSignedTestCert(
-        ['claude.ai', 'api.anthropic.com', 'bridge.claudeusercontent.com', 'claude-proxy-verify.invalid', 'ipv4.icanhazip.com', 'checkip.amazonaws.com', 'api.ipify.org', 'cp.cloudflare.com', 'ident.me', 'www.google.com', 'www.google.com.hk', 'notebooklm.google.com', 'notebook.google.com', 'www.youtube.com'],
+        ['claude.ai', 'api.anthropic.com', 'bridge.claudeusercontent.com', 'claude-proxy-verify.invalid', 'ipv4.icanhazip.com', 'checkip.amazonaws.com', 'api.ipify.org', 'cp.cloudflare.com', 'ident.me', 'www.google.com', 'www.google.com.hk', 'notebooklm.google.com', 'notebook.google.com', 'www.youtube.com', 'ipwho.is', 'ipinfo.io', 'api.country.is', 'ipapi.co'],
         ['127.0.0.1']
       );
       await Promise.all([writeFile(testTlsCertPath, certPem, 'utf8'), writeFile(testTlsKeyPath, keyPem, 'utf8')]);

@@ -267,7 +267,8 @@ export class AntigravityGuardController {
             runLightweight &&
             prevProbe &&
             !this.nodeProbeError &&
-            (isValidIsoCountryCode(prevProbe.googleCountryCode) || prevProbe.googleAiSupported !== undefined)
+            isValidIsoCountryCode(prevProbe.countryCode) &&
+            isValidIsoCountryCode(prevProbe.googleCountryCode)
           );
 
           try {
@@ -292,7 +293,7 @@ export class AntigravityGuardController {
 
             const generalOpts = {
               proxyUrl, viaChannel: channelDesc, timeoutMs: 7500, defaultErrMsg: '探测超时', includeCustom: false,
-              transportHosts: agKernel.getBoundTransportHosts(), signal: agController.signal, geoIp: this.ctx.geoIp,
+              transportHosts: agKernel.getBoundTransportHosts(), allowOnlineGeoLookup: false, signal: agController.signal, geoIp: this.ctx.geoIp,
             };
 
             let firstPass: Awaited<ReturnType<typeof probeOnceViaChannel>>;
@@ -318,7 +319,11 @@ export class AntigravityGuardController {
             lastErrMsg = firstPass.errMsg;
             if (probeSuccess && this.isCurrentProbe(seqAtStart, curCfg)) {
               agKernel.clearForwardingError();
-              if (canReuseGoogle && prevProbe && probeSuccess.countryCode.toUpperCase() === prevProbe.countryCode.toUpperCase()) {
+              const prevIp = normalizeIpAddress(prevProbe?.ip);
+              const curIp = normalizeIpAddress(probeSuccess.ip);
+              if (canReuseGoogle && prevProbe && prevIp && curIp && prevIp === curIp) {
+                probeSuccess.countryCode = prevProbe.countryCode;
+                probeSuccess.countryName = prevProbe.countryName;
                 probeSuccess.googleCountryCode = prevProbe.googleCountryCode;
                 probeSuccess.googleCountryName = prevProbe.googleCountryName;
                 probeSuccess.googleAiSupported = prevProbe.googleAiSupported;

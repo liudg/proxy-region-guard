@@ -78,14 +78,6 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Target Release: $tag (version=$ver)"
 
-      - name: Sync latest GeoLite2 Country offline IP database
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          npm install "@ip-location-db/geolite2-country-mmdb@latest" --no-save --ignore-scripts
-          $mmdbPkg = Get-Content -Raw node_modules/@ip-location-db/geolite2-country-mmdb/package.json | ConvertFrom-Json
-          Write-Host "Bundling latest @ip-location-db/geolite2-country-mmdb@$($mmdbPkg.version)"
-
       - name: TypeScript static check
         run: npx tsc --noEmit
 
@@ -176,5 +168,4 @@ jobs:
             release/ProxyRegionGuard-Setup-v${{ steps.meta.outputs.version }}-win32-x64.exe
             release/ProxyRegionGuard-v${{ steps.meta.outputs.version }}-win32-x64.zip
             release/app-v${{ steps.meta.outputs.version }}.asar.gz
-            release/geolite2-country.mmdb.gz
             release/latest.json

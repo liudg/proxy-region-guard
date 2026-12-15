@@ -65,13 +65,13 @@ export function verifyTransportHostsAndPureSafety(): void {
   const makeOfflineGeoMissingProbe = (countryCode: string): ProbeResult => ({
     ip: countryCode === 'US' ? '198.51.100.1' : '198.51.100.2', countryCode, countryName: countryCode === 'US' ? '美国' : '日本',
     viaChannel: '测试通道', latencyMs: 50, checkedAt: Date.now(), claudeTraceLoc: 'JP', claudeTraceIp: '203.0.113.10',
-    claudeTraceCountryCode: undefined, claudeTraceError: '离线 GeoIP 数据库无法确定出口 203.0.113.10 的国家',
+    claudeTraceCountryCode: undefined, claudeTraceError: '在线 GeoIP 无法确定出口 203.0.113.10 的国家',
     claudeTraceCheckedAt: Date.now(), regionMismatchDetail: null,
   });
 
   assert.equal(isProbeRegionMismatched(makeOfflineGeoMissingProbe('US')), false);
   assert.equal(isProbeRegionMismatched(makeOfflineGeoMissingProbe('JP')), false);
-  assert.ok(getTargetServiceVerificationError(makeOfflineGeoMissingProbe('US'), 'claude')?.includes('离线 GeoIP'));
+  assert.ok(getTargetServiceVerificationError(makeOfflineGeoMissingProbe('US'), 'claude')?.includes('在线 GeoIP'));
   assert.equal(isProbeRegionMismatched({ ...makeOfflineGeoMissingProbe('US'), claudeTraceError: undefined, claudeTraceCountryCode: 'JP' }), true);
 
   for (const cc of ['US', 'JP']) {

@@ -1,4 +1,4 @@
-import { getCountryNameZh, isValidIsoCountryCode } from '../../shared/countries';
+import { getCountryNameZh, GOOGLE_RESTRICTED_CODES, isValidIsoCountryCode } from '../../shared/countries';
 import { getTargetServiceVerificationError } from '../../shared/probeValidation';
 import { AppStateSnapshot, ProbeResult } from '../../shared/types';
 import { formatTime, humanizeClaudeLineIssue } from './dashboardTypes';
@@ -41,6 +41,7 @@ export interface HeroStatusModel {
 }
 
 export interface AntigravityGoogleIssueDetail {
+  severity: 'restricted' | 'unconfirmed' | 'notice';
   badge: string;
   title: string;
   description: string;
@@ -128,23 +129,46 @@ export function describeAntigravityGoogleIssue(
   const isCommonRecommended = baseCode === 'JP' || baseCode === 'US' || baseCode === 'SG';
   const verb = options.isRestart ? '重启' : '启动';
 
+  const isGoogleRestricted = Boolean(googleCode && GOOGLE_RESTRICTED_CODES.has(googleCode));
   const googleRegionLabel = isMismatch && googleName
     ? `${googleName}（不一致）`
+    : isGoogleRestricted && googleName
+    ? `${googleName}（受限）`
     : googleName
     ? `${googleName}（一致）`
     : '未识别';
-  const googleRegionState: CheckItemState = isMismatch ? 'warn' : googleName ? 'ok' : 'muted';
+  const googleRegionState: CheckItemState = isMismatch || isGoogleRestricted ? 'warn' : googleName ? 'ok' : 'muted';
   const aiServiceLabel = isAiUnsupported ? '不受支持' : probe.googleAiSupported === true ? '可用' : '待确认';
   const aiServiceState: CheckItemState = isAiUnsupported ? 'warn' : probe.googleAiSupported === true ? 'ok' : 'muted';
 
   if (isMismatch && googleName) {
     const aiTail = isAiUnsupported ? '，且 Google AI 服务不支持该地区' : '';
+    const isGoogleCn = googleCode === 'CN';
+    if (isGoogleCn || isAiUnsupported || isGoogleRestricted) {
+      const cnTag = isGoogleCn ? '（疑似送中节点）' : '';
+      return {
+        severity: 'restricted',
+        badge: options.runningProxied ? '运行中 · 地区受限' : '地区受限 · 建议换线',
+        title: `${baseName}线路被 Google 识别为${googleName}`,
+        description: `线路出口为${baseName}，但 Google 实际识别为${googleName}${aiTail}${cnTag}，建议更换干净线路。`,
+        confirmTitle: `仍要使用受限线路${verb}？`,
+        confirmMessage: `当前${baseName}线路被 Google 实际识别为${googleName}${aiTail}，强行${verb}可能导致登录失败或服务不可用${options.isRestart ? '（重启前请先保存未保存内容）' : ''}。建议先更换线路。`,
+        isMismatch,
+        isAiUnsupported,
+        googleRegionLabel,
+        googleRegionState,
+        aiServiceLabel,
+        aiServiceState,
+      };
+    }
+    const aiConfirmedOk = probe.googleAiSupported === true;
     return {
-      badge: options.runningProxied ? '运行中 · 地区受限' : '地区受限 · 建议换线',
+      severity: 'notice',
+      badge: options.runningProxied ? '运行中 · 地区有差异' : '地区有差异 · 可留意',
       title: `${baseName}线路被 Google 识别为${googleName}`,
-      description: `线路出口为${baseName}，但 Google 实际识别为${googleName}${aiTail}（疑似送中节点），建议更换干净线路。`,
-      confirmTitle: `仍要使用受限线路${verb}？`,
-      confirmMessage: `当前${baseName}线路被 Google 实际识别为${googleName}${aiTail}，强行${verb}可能导致登录失败或服务不可用${options.isRestart ? '（重启前请先保存未保存内容）' : ''}。建议先更换线路。`,
+      description: `线路出口为${baseName}，Google 实际识别为${googleName}，${aiConfirmedOk ? '当前 AI 服务可用' : '当前 AI 服务状态待确认'}（常见于广播 IP 或跨区路由），如遇异常可更换线路。`,
+      confirmTitle: `使用地区有差异的线路${verb}？`,
+      confirmMessage: `当前${baseName}线路被 Google 识别为${googleName}（${aiConfirmedOk ? 'AI 服务可用' : 'AI 服务待确认'}），通常来自广播 IP 或跨区路由${options.isRestart ? '（重启前请先保存未保存内容）' : ''}。确认继续${verb}吗？`,
       isMismatch,
       isAiUnsupported,
       googleRegionLabel,
@@ -162,6 +186,7 @@ export function describeAntigravityGoogleIssue(
       ? `出口${googleName ? `与 Google 识别均为${baseName}` : `位于${baseName}`}，但当前出口 IP 被 Google AI 判定不受支持，建议更换其他节点。`
       : `Google AI 服务不支持${googleName || baseName}地区，建议更换美国、日本或新加坡线路。`;
     return {
+      severity: 'restricted',
       badge: options.runningProxied ? '运行中 · 服务受限' : '服务受限 · 建议换线',
       title,
       description,
@@ -177,11 +202,17 @@ export function describeAntigravityGoogleIssue(
   }
 
   const fallbackDesc = sanitizeUserReason(probe.regionMismatchDetail, 'Google 地区检测未通过，建议更换其他可用海外线路。');
+  const regionUnconfirmed = !baseCode && !googleCode;
   return {
-    badge: options.runningProxied ? '运行中 · 地区受限' : '地区受限 · 建议换线',
-    title: `${baseName}线路地区校验异常`,
+    severity: regionUnconfirmed ? 'unconfirmed' : 'restricted',
+    badge: regionUnconfirmed
+      ? (options.runningProxied ? '运行中 · 地区未确认' : '地区未确认 · 建议重测')
+      : (options.runningProxied ? '运行中 · 地区受限' : '地区受限 · 建议换线'),
+    title: regionUnconfirmed
+      ? '未能确认线路出口与 Google 地区'
+      : isGoogleRestricted && googleName ? `${googleName}地区受 Google 限制` : `${baseName}线路地区校验异常`,
     description: fallbackDesc,
-    confirmTitle: `仍要使用受限线路${verb}？`,
+    confirmTitle: regionUnconfirmed ? `仍要使用地区未确认的线路${verb}？` : `仍要使用受限线路${verb}？`,
     confirmMessage: `${fallbackDesc}${options.isRestart ? '重启前请先保存未保存内容。' : ''}确认仍要继续${verb}吗？`,
     isMismatch,
     isAiUnsupported,
@@ -392,7 +423,8 @@ export function buildClaudeHeroModel(
     } else if (isSplitMismatch && isUnsupported && probe && baseCode && claudeActualName) {
       badgeText = '不可启动 · 地区校验未通过';
       title = `访问 Claude 实际落在${claudeActualName}`;
-      description = `节点出口为${probe.countryName}，但访问 Claude 实际落在${claudeActualName}（疑似分流/送中且 Claude 不支持），已拦截启动保护账号。`;
+      const splitTag = claudeActualCode === 'CN' ? '疑似分流/送中且 Claude 不支持' : '疑似跨区分流至 Claude 不支持地区';
+      description = `节点出口为${probe.countryName}，但访问 Claude 实际落在${claudeActualName}（${splitTag}），已拦截启动保护账号。`;
       checkValue = `实测${claudeActualName}（不支持）`;
     } else if (isUnsupported && claudeActualName) {
       badgeText = '不可启动 · 地区不支持';
@@ -502,7 +534,8 @@ export function buildAntigravityHeroModel(
       ? { sampleCount: quality.sampleCount, ipChangeCount: quality.ipChangeCount, distinctIpCount: quality.distinctIpCount }
       : null;
   const latencySuffix = probe ? ` · ${probe.latencyMs} ms` : '';
-  const regionName = probe?.countryName || '固定';
+  const validProbeFlag = isValidIsoCountryCode(probe?.countryCode) ? probe!.countryCode.toUpperCase() : null;
+  const regionName = validProbeFlag ? (probe?.countryName || '固定') : '固定';
   const googleIssue = describeAntigravityGoogleIssue(probe, { runningProxied: ag.running && ag.proxiedSession });
 
   if (!config.antigravityClashNode) {
@@ -609,8 +642,8 @@ export function buildAntigravityHeroModel(
       badgeText: '运行中 · 未走固定线路',
       title: '当前窗口未接入固定线路',
       description: desc,
-      flagCode: probe?.countryCode || null,
-      iconKind: probe?.countryCode ? 'flag' : 'brand',
+      flagCode: validProbeFlag,
+      iconKind: validProbeFlag ? 'flag' : 'brand',
       exitIp,
       checks: [
         { key: '出口线路', value: `${regionName}${latencySuffix}`, state: probe ? 'ok' : 'muted', title: exitIp || regionName },
@@ -631,11 +664,11 @@ export function buildAntigravityHeroModel(
       badgeText: googleIssue.badge,
       title: googleIssue.title,
       description: googleIssue.description,
-      flagCode: probe.countryCode,
-      iconKind: 'flag',
+      flagCode: validProbeFlag,
+      iconKind: validProbeFlag ? 'flag' : 'brand',
       exitIp,
       checks: [
-        { key: '出口线路', value: `${regionName}${latencySuffix}`, state: 'ok', title: exitIp || regionName },
+        { key: '出口线路', value: validProbeFlag ? `${regionName}${latencySuffix}` : `未确认${latencySuffix}`, state: validProbeFlag ? 'ok' : 'warn', title: exitIp || regionName },
         { key: 'Google 识别', value: googleIssue.googleRegionLabel, state: googleIssue.googleRegionState, title: googleIssue.description },
         { key: 'AI 服务', value: googleIssue.aiServiceLabel, state: googleIssue.aiServiceState, title: googleIssue.description },
       ],
@@ -649,8 +682,8 @@ export function buildAntigravityHeroModel(
       badgeText: '固定线路运行中',
       title: `${regionName}固定线路运行中`,
       description: '已绑定独立固定线路，退出 AI 专线后当前窗口依然保持可用。',
-      flagCode: probe?.countryCode || null,
-      iconKind: probe?.countryCode ? 'flag' : 'brand',
+      flagCode: validProbeFlag,
+      iconKind: validProbeFlag ? 'flag' : 'brand',
       exitIp,
       hoppingIpAlert,
       checks: [
@@ -662,20 +695,26 @@ export function buildAntigravityHeroModel(
     };
   }
 
+  const aiCheck: StatusCheckItem = {
+    key: 'AI 服务',
+    value: probe?.googleAiSupported === true ? '可用' : '待确认',
+    state: probe?.googleAiSupported === true ? 'ok' : 'muted',
+  };
+
   if (!installed) {
     return {
       tone: 'ok',
       badgeText: '线路已就绪 · 仅终端可用',
       title: `${regionName}线路已就绪（未检测到桌面版）`,
       description: '固定线路核验已通过，终端 agy 命令可直接共用；如需启动桌面版请指定程序路径。',
-      flagCode: probe?.countryCode || null,
-      iconKind: probe?.countryCode ? 'flag' : 'brand',
+      flagCode: validProbeFlag,
+      iconKind: validProbeFlag ? 'flag' : 'brand',
       exitIp,
       hoppingIpAlert,
       checks: [
         { key: '出口线路', value: `${regionName}${latencySuffix}`, state: probe ? 'ok' : 'muted', title: exitIp || regionName },
         { key: 'Google 识别', value: probe?.googleCountryName ? `${probe.googleCountryName}（一致）` : '待复核', state: probe?.googleCountryName ? 'ok' : 'muted' },
-        { key: 'AI 服务', value: probe?.googleAiSupported === true ? '可用' : '无需改时区', state: probe ? 'ok' : 'muted' },
+        aiCheck,
       ],
       actionKind: 'no-desktop',
     };
@@ -688,33 +727,36 @@ export function buildAntigravityHeroModel(
       badgeText: '不可启动 · 环境未就绪',
       title: '当前无法启动 Antigravity',
       description: desc,
-      flagCode: probe?.countryCode || null,
+      flagCode: validProbeFlag,
       iconKind: 'error',
       exitIp,
       checks: [
         { key: '专属通道', value: '未就绪', state: 'err', title: desc },
         { key: 'Google 识别', value: probe?.googleCountryName || '待确认', state: 'muted' },
-        { key: 'AI 服务', value: probe?.googleAiSupported === true ? '可用' : '待确认', state: 'muted' },
+        aiCheck,
       ],
       actionKind: 'reconnect-kernel',
     };
   }
 
+  const allGoogleVerified = Boolean(probe?.googleCountryName && probe.googleAiSupported === true);
   return {
     tone: 'ok',
     badgeText: probe ? '检测通过 · 可启动' : '固定线路已就绪',
     title: `${regionName}固定线路已就绪`,
-    description: probe
+    description: allGoogleVerified
       ? '出口归属、Google 地区识别与 AI 服务均已核验通过，无需修改电脑时区。'
+      : probe
+      ? '固定线路已连通，部分 Google 地区或 AI 服务状态待确认，无需修改电脑时区。'
       : '专属通道已就绪，无需修改电脑时区，点击即可通过固定线路启动。',
-    flagCode: probe?.countryCode || null,
-    iconKind: probe?.countryCode ? 'flag' : 'brand',
+    flagCode: validProbeFlag,
+    iconKind: validProbeFlag ? 'flag' : 'brand',
     exitIp,
     hoppingIpAlert,
     checks: [
       { key: '出口线路', value: `${regionName}${latencySuffix}`, state: probe ? 'ok' : 'muted', title: exitIp || regionName },
       { key: 'Google 识别', value: probe?.googleCountryName ? `${probe.googleCountryName}（一致）` : '待复核', state: probe?.googleCountryName ? 'ok' : 'muted' },
-      { key: 'AI 服务', value: probe?.googleAiSupported === true ? '可用' : '无需改时区', state: probe ? 'ok' : 'muted' },
+      aiCheck,
     ],
     actionKind: 'launch-ready',
   };

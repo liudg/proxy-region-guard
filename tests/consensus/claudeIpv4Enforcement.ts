@@ -47,10 +47,7 @@ export async function verifyClaudeIpv4Enforcement(coreDir: string): Promise<void
   const tlsCertPath = process.env.GUARD_TEST_TLS_CERT, tlsKeyPath = process.env.GUARD_TEST_TLS_KEY;
   assert.ok(tlsCertPath && tlsKeyPath, '缺少测试 TLS 证书环境变量');
   const geo = new GeoIpService();
-  await geo.init(process.cwd());
   const expectedIpv4Exit = '35.75.214.251', expectedIpv6Exit = '2406:da14:428:8701:8627:42b:8d6d:ac89';
-  assert.equal(geo.lookupOfflineStrict(expectedIpv4Exit).countryCode, 'JP');
-  assert.equal(geo.lookupOfflineStrict(expectedIpv6Exit).countryCode, 'JP');
 
   const rig = await createIpv4VlessTestRig(ipv4Root, fs.readFileSync(tlsCertPath, 'utf8'), fs.readFileSync(tlsKeyPath, 'utf8'), expectedIpv4Exit);
   const { dnsPort, dnsQueries, plainHostHeaders, vlessTargets, vergeDir, vlessSnap } = rig;

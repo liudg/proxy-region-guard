@@ -16,20 +16,9 @@ export function getElectronEsbuildOptions() {
   };
 }
 
-export function syncBundledMmdb() {
-  const src = path.join(rootDir, 'node_modules', '@ip-location-db', 'geolite2-country-mmdb', 'geolite2-country.mmdb');
-  const destDir = path.join(rootDir, 'resources');
-  if (!fs.existsSync(src)) return;
-  fs.mkdirSync(destDir, { recursive: true });
-  for (const obs of ['geolite2-country-ipv4.mmdb', 'geolite2-country-ipv6.mmdb']) fs.rmSync(path.join(destDir, obs), { force: true });
-  const dest = path.join(destDir, 'geolite2-country.mmdb'), s = fs.statSync(src);
-  if (!fs.existsSync(dest) || s.size !== fs.statSync(dest).size || s.mtimeMs > fs.statSync(dest).mtimeMs) fs.copyFileSync(src, dest);
-}
-
 export async function buildElectronMain() {
   await esbuild.build(getElectronEsbuildOptions());
   compileGuardCliShim(path.join(rootDir, 'dist-electron'));
-  syncBundledMmdb();
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

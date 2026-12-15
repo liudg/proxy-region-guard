@@ -30,7 +30,6 @@ export async function validateWindowsLocaleHandling(root: string, coreDir: strin
   const geoSwitchingKey = `${testRegRoot}\\GeoSwitching`, geoCnKey = `${testRegRoot}\\GeoCn`, missingKey = `${testRegRoot}\\DoesNotExist`;
 
   const geoIp = new GeoIpService();
-  await geoIp.init(process.cwd());
   const store = new ConfigStore(), service = new PrivateProxyService(`${root}\\locale-test-kernels`, coreDir);
   const engine = new ProbeEngine(store, geoIp, new ClashMonitor(null), service);
 

@@ -5,13 +5,13 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import type { Duplex } from 'node:stream';
 import { NodeSnapshot } from '../../electron/clash';
-import { GeoIpService } from '../../electron/system';
 import { closeServer, freePort, listen, parseHttpConnectAuthority, parseHttpHostHeader, writeVergeProfile } from './testHarness';
 import { encodeVisitorToken } from './transportAndPureSafety';
 
-export type ProxyClaudeTraceMode = 'normal' | 'bad-first-then-ok' | 'loc-xx-then-fail' | 'drift-loc-xx-then-old-ok' | 'foreign-loc-xx-then-proxy-ok' | 'proxy-loc-xx-then-foreign-ok';
+export type ProxyClaudeTraceMode = 'normal' | 'bad-first-then-ok' | 'loc-xx-then-fail' | 'drift-loc-xx-then-old-ok' | 'foreign-loc-xx-then-proxy-ok' | 'proxy-loc-xx-then-foreign-ok' | 'drifted-ip-jp';
 export type ForeignClaudeTraceMode = 'normal' | 'loc-xx-proxy-ip';
-export type ProxyGoogleMode = 'normal' | 'cn-songzhong-hkredirect' | 'cn-songzhong-hkredirect-yt-fallback-us' | 'cn-songzhong-yt-protobuf-only' | 'same-country-ai-unsupported';
+export type ProxyGoogleMode = 'normal' | 'cn-songzhong-hkredirect' | 'cn-songzhong-hkredirect-yt-fallback-us' | 'cn-songzhong-yt-protobuf-only' | 'same-country-ai-unsupported' | 'cross-region-ai-supported' | 'cross-region-ai-unconfirmed' | 'all-region-failed-ai-ok';
+export type OnlineGeoTestMode = 'normal' | 'fail-all' | 'broadcast-stale-il';
 export type RelayTimingMode = 'delay-target' | 'delay-target-short' | 'stall-first';
 
 export interface ConsensusRelayRig {
@@ -44,6 +44,10 @@ export interface ConsensusRelayRig {
     proxyGoogleMode: ProxyGoogleMode;
     proxyGoogleHkRedirectFollowHits: number;
     proxyNotebookDomainMigrationHits: number;
+    onlineGeoLookupHits: number;
+    onlineGeoMode: OnlineGeoTestMode;
+    onlineGeoDelayMs: number;
+    proxyCloudflareDisabled: boolean;
     relayMode: RelayTimingMode;
     relayHits: number;
     holdClaudePrimary: boolean;
@@ -58,17 +62,23 @@ export interface ConsensusRelayRig {
   cleanup: () => Promise<void>;
 }
 
-export async function createConsensusRelayRig(liveRoot: string, tlsCert: string, tlsKey: string, geo: GeoIpService): Promise<ConsensusRelayRig> {
+export async function createConsensusRelayRig(liveRoot: string, tlsCert: string, tlsKey: string): Promise<ConsensusRelayRig> {
   const expectedProxyIp = '1.0.16.1', expectedProxyDriftedIp = '1.0.16.2', expectedForeignIp = '8.8.8.8';
-  const expectedProxyCountry = geo.lookupOfflineStrict(expectedProxyIp).countryCode;
-  assert.equal(geo.lookupOfflineStrict(expectedProxyDriftedIp).countryCode, expectedProxyCountry);
-  const expectedForeignCountry = geo.lookupOfflineStrict(expectedForeignIp).countryCode;
+  const expectedProxyCountry = 'JP', expectedForeignCountry = 'US';
   assert.notEqual(expectedProxyCountry, expectedForeignCountry);
+  const ipCountryBook: Record<string, string> = {
+    [expectedProxyIp]: expectedProxyCountry,
+    [expectedProxyDriftedIp]: expectedProxyCountry,
+    [expectedForeignIp]: expectedForeignCountry,
+    '79.176.52.68': 'JP',
+    '8.8.4.4': 'US',
+  };
 
   const allSockets = new Set<Duplex>();
   const state: ConsensusRelayRig['state'] = {
     proxyClaudeTraceMode: 'normal', proxyClaudeTraceHits: 0, foreignClaudeTraceMode: 'normal',
-    proxyGoogleMode: 'normal', proxyGoogleHkRedirectFollowHits: 0, proxyNotebookDomainMigrationHits: 0,
+    proxyGoogleMode: 'normal', proxyGoogleHkRedirectFollowHits: 0, proxyNotebookDomainMigrationHits: 0, onlineGeoLookupHits: 0,
+    onlineGeoMode: 'normal', onlineGeoDelayMs: 0, proxyCloudflareDisabled: false,
     relayMode: 'delay-target', relayHits: 0, holdClaudePrimary: false,
     claudeHoldReleasedCount: 0, claudeHoldClosedBeforeReleaseCount: 0,
     onPassHostAccepted: null, beforePassTunnelReady: null, onHeldDropReady: null, onClaudeHoldReady: null, onProxyClaudeTraceHit1: null,
@@ -79,9 +89,31 @@ export async function createConsensusRelayRig(liveRoot: string, tlsCert: string,
   const createRealTlsExitOrigin = (exitIp: string, exitCountry: string, isProxySide: boolean) =>
     https.createServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
       const host = String(req.headers.host || '').split(':')[0].toLowerCase(), reqPath = req.url || '/';
+      if (host === 'ipwho.is' || host === 'ipinfo.io' || host === 'api.country.is' || host === 'ipapi.co') {
+        state.onlineGeoLookupHits++;
+        const replyGeo = () => {
+          if (res.writableEnded || res.destroyed) return;
+          if (state.onlineGeoMode === 'fail-all') return sendText(res, 'bad gateway', 502);
+          const rawIp = decodeURIComponent(reqPath.split('?')[0].replace(/^\/|\/json\/?$/g, ''));
+          const cc = state.onlineGeoMode === 'broadcast-stale-il' && rawIp === expectedProxyIp ? 'IL' : ipCountryBook[rawIp];
+          if (!cc) return sendText(res, JSON.stringify({ success: false, bogon: true, error: true }), 200, 'application/json; charset=utf-8');
+          const payload = host === 'ipwho.is' ? { success: true, ip: rawIp, country_code: cc }
+            : host === 'ipapi.co' ? { ip: rawIp, country_code: cc }
+            : { ip: rawIp, country: cc };
+          return sendText(res, JSON.stringify(payload), 200, 'application/json; charset=utf-8');
+        };
+        if (state.onlineGeoDelayMs > 0) {
+          const timer = setTimeout(replyGeo, state.onlineGeoDelayMs);
+          req.once('close', () => clearTimeout(timer));
+          return;
+        }
+        return replyGeo();
+      }
       if (reqPath.startsWith('/cdn-cgi/trace')) {
+        if (isProxySide && host !== 'claude.ai' && state.proxyCloudflareDisabled) return sendText(res, 'bad gateway', 502);
         if (isProxySide && host === 'claude.ai') {
           const hit = ++state.proxyClaudeTraceHits, mode = state.proxyClaudeTraceMode;
+          if (mode === 'drifted-ip-jp') return sendText(res, cfTrace('claude.ai', expectedProxyDriftedIp, expectedProxyCountry));
           if (mode === 'bad-first-then-ok' && hit === 1) return sendText(res, 'ok-without-valid-ip\n');
           if (mode === 'loc-xx-then-fail') return hit === 1 ? sendText(res, cfTrace('claude.ai', expectedForeignIp, 'XX')) : sendText(res, 'bad gateway', 502);
           if (mode === 'drift-loc-xx-then-old-ok' && hit === 1) return sendText(res, cfTrace('claude.ai', expectedProxyDriftedIp, 'XX'));
@@ -97,14 +129,18 @@ export async function createConsensusRelayRig(liveRoot: string, tlsCert: string,
         return sendText(res, cfTrace(host, exitIp, exitCountry));
       }
       if (reqPath.startsWith('/sw.js_data')) {
+        if (isProxySide && state.proxyGoogleMode === 'all-region-failed-ai-ok') return sendText(res, 'bad gateway', 502);
         if (isProxySide && state.proxyGoogleMode === 'cn-songzhong-hkredirect-yt-fallback-us') {
           return sendText(res, `)]}'\n[["yt.sw.adr",null,[[["en","US",null,"${exitIp}"]]]]]`, 200, 'application/json; charset=utf-8');
         }
         const isCn = isProxySide && (state.proxyGoogleMode === 'cn-songzhong-hkredirect' || state.proxyGoogleMode === 'cn-songzhong-yt-protobuf-only');
-        const visitor = encodeVisitorToken(isCn ? 'CN' : exitCountry), gl = isCn ? 'US' : exitCountry;
+        const isCrossUs = isProxySide && (state.proxyGoogleMode === 'cross-region-ai-supported' || state.proxyGoogleMode === 'cross-region-ai-unconfirmed');
+        const effectiveCountry = isCn ? 'CN' : isCrossUs ? 'US' : exitCountry;
+        const visitor = encodeVisitorToken(effectiveCountry), gl = isCn ? 'US' : effectiveCountry;
         return sendText(res, `)]}'\n[["yt.sw.adr",null,[[["en","${gl}",null,"${exitIp}",null,null,null,null,null,null,null,"Robot","Bot or Crawler","${visitor}"]]]]]`, 200, 'application/json; charset=utf-8');
       }
       if (host === 'notebooklm.google.com') {
+        if (isProxySide && state.proxyGoogleMode === 'cross-region-ai-unconfirmed') return sendText(res, 'bad gateway', 502);
         const unsup = isProxySide && (state.proxyGoogleMode === 'cn-songzhong-hkredirect' || state.proxyGoogleMode === 'cn-songzhong-hkredirect-yt-fallback-us');
         res.writeHead(unsup ? 302 : 301, { Location: unsup ? 'https://notebooklm.google?location=unsupported' : 'https://notebook.google.com/' });
         return void res.end();
@@ -124,8 +160,9 @@ export async function createConsensusRelayRig(liveRoot: string, tlsCert: string,
           res.writeHead(302, { Location: 'https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes&q=https://www.google.com.hk/%3Fhl%3Den' });
           return void res.end();
         }
-        if (isProxySide && state.proxyGoogleMode === 'cn-songzhong-yt-protobuf-only') return sendText(res, 'bad gateway', 502);
-        return sendText(res, `<!doctype html><html><script>var cfg={"MgUcDb":"${exitCountry}"};</script></html>`, 200, 'text/html; charset=utf-8');
+        if (isProxySide && (state.proxyGoogleMode === 'cn-songzhong-yt-protobuf-only' || state.proxyGoogleMode === 'all-region-failed-ai-ok')) return sendText(res, 'bad gateway', 502);
+        const searchCountry = isProxySide && (state.proxyGoogleMode === 'cross-region-ai-supported' || state.proxyGoogleMode === 'cross-region-ai-unconfirmed') ? 'US' : exitCountry;
+        return sendText(res, `<!doctype html><html><script>var cfg={"MgUcDb":"${searchCountry}"};</script></html>`, 200, 'text/html; charset=utf-8');
       }
       sendText(res, `${exitIp}\n`);
     });

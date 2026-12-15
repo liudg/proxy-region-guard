@@ -20,9 +20,10 @@ import { signUpdateManifest, verifyUpdateManifestSignature } from '../electron/u
 import { makeNodePickerQualityKey, NODE_QUALITY_TTL_MS, summarizeNodeQuality } from '../src/shared/nodeQuality';
 import { getTargetServiceVerificationError, isValidIpAddress } from '../src/shared/probeValidation';
 import { isWindowsLocaleMatchingCountry } from '../src/shared/timezones';
-import { AppStateSnapshot } from '../src/shared/types';
+import { AppStateSnapshot, ProbeResult } from '../src/shared/types';
 import { UpdateReleaseManifest, validateUpdateManifestStructure } from '../src/shared/updateManifest';
-import { buildAntigravityHeroModel, buildClaudeHeroModel, formatShortTimeZone } from '../src/components/dashboard/launcherStatusModel';
+import { applyGoogleRegionToProbe } from '../electron/probe';
+import { buildAntigravityHeroModel, buildClaudeHeroModel, describeAntigravityGoogleIssue, formatShortTimeZone } from '../src/components/dashboard/launcherStatusModel';
 import { assertPortReleased, closeServer, freePort, listen, root, stageMihomoCore, until, writeVergeProfile } from './consensus/testHarness';
 import { validateSnapshots } from './snapshotValidation';
 import { validateWindowsLocaleHandling } from './winLocaleValidation';
@@ -95,7 +96,7 @@ async function run(): Promise<void> {
     antigravityState: {
       detectedExePath: 'C:\\Antigravity\\Antigravity.exe', installType: 'standard', running: false, uiProcessCount: 0, languageServerCount: 0, totalProcessCount: 0, cliSessionCount: 0,
       proxiedSession: false, canLaunch: true, launchHint: null, isProbingNode: false,
-      nodeProbe: { ip: '103.88.14.21', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 881, checkedAt: Date.now(), googleCountryCode: 'HK', googleCountryName: '中国香港', googleAiSupported: false, regionMismatchDetail: '离线库为 日本 (JP)，但 Google 实际识别为 中国香港 (HK)' },
+      nodeProbe: { ip: '103.88.14.21', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 881, checkedAt: Date.now(), googleCountryCode: 'HK', googleCountryName: '中国香港', googleAiSupported: false, regionMismatchDetail: '线路出口为 日本 (JP)，但 Google 实际识别为 中国香港 (HK)，且 NotebookLM 判定该地区不受支持' },
       nodeProbeError: null,
     },
     cliState: {
@@ -104,17 +105,97 @@ async function run(): Promise<void> {
       antigravityCli: { command: 'agy', channel: 'antigravity', enabled: true, shimReady: true, detectedTargetPath: 'C:\\agy.cmd', activeSessions: 0 },
     },
     updateState: { currentVersion: '2.2.0', electronVersion: '33.2.1', isPackaged: false, status: 'idle', hasUpdate: false, latestVersion: null, publishedAt: null, releaseNotes: null, deliveryMode: null, includeMmdbUpdate: false, downloadTotalBytes: null, downloadedBytes: 0, progressPercent: null, signatureVerified: false, lastCheckedAt: null, lastSuccessfulCheckAt: null, viaChannel: null, error: null, releasePageUrl: 'https://example.com' },
-    geoDbSource: 'offline',
+    geoDbSource: '实时出口识别 + 在线归属缓存',
     logs: [],
   };
   baseUiSnap.config = { ...baseUiSnap.config, selectedClashNode: 'JP-01', antigravityClashNode: 'JP-03' };
   assert.equal(formatShortTimeZone('(UTC+09:00) 大阪，札幌，东京'), '东京 (UTC+9)');
-  const agSongzhong = buildAntigravityHeroModel(baseUiSnap, { isSwitchingNode: false });
-  assert.equal(agSongzhong.tone, 'warn');
-  assert.equal(agSongzhong.actionKind, 'risky-launch');
-  assert.equal(agSongzhong.exitIp, '103.88.14.21');
-  assert.match(agSongzhong.title, /日本线路被 Google 识别为中国香港/);
-  assert.doesNotMatch(agSongzhong.description, /建议换美\/日\/新/);
+  const agRestrictedMismatch = buildAntigravityHeroModel(baseUiSnap, { isSwitchingNode: false });
+  assert.equal(agRestrictedMismatch.tone, 'warn');
+  assert.equal(agRestrictedMismatch.actionKind, 'risky-launch');
+  assert.equal(agRestrictedMismatch.exitIp, '103.88.14.21');
+  assert.match(agRestrictedMismatch.title, /日本线路被 Google 识别为中国香港/);
+  assert.match(agRestrictedMismatch.badgeText, /地区受限/);
+  assert.doesNotMatch(agRestrictedMismatch.description, /建议换美\/日\/新|疑似送中/);
+
+  const agCnProbe = { ip: '103.88.14.21', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 220, checkedAt: Date.now(), googleCountryCode: 'CN', googleCountryName: '中国大陆', googleAiSupported: false, regionMismatchDetail: '线路出口为 日本 (JP)，但 Google 实际识别为 中国大陆 (CN)，且 NotebookLM 判定该地区不受支持（疑似送中节点）' };
+  const agCnSongzhong = buildAntigravityHeroModel({
+    ...baseUiSnap,
+    antigravityState: { ...baseUiSnap.antigravityState, nodeProbe: agCnProbe },
+  }, { isSwitchingNode: false });
+  assert.match(agCnSongzhong.badgeText, /地区受限/);
+  assert.match(agCnSongzhong.description, /疑似送中节点/);
+  assert.equal(describeAntigravityGoogleIssue(agCnProbe)?.severity, 'restricted');
+
+  // 广播 IP + Google 非受限地区 + AI 确认可用：直接采用 Google 地区，不报差异或风险
+  const agAdoptedProbe: ProbeResult = { ip: '79.176.52.68', countryCode: 'IL', countryName: '以色列', viaChannel: 'test', latencyMs: 262, checkedAt: Date.now() };
+  applyGoogleRegionToProbe(agAdoptedProbe, { countryCode: 'JP', aiSupported: true });
+  assert.equal(agAdoptedProbe.countryCode, 'JP');
+  assert.equal(agAdoptedProbe.googleCountryCode, 'JP');
+  assert.equal(agAdoptedProbe.regionMismatchDetail, null);
+  assert.equal(describeAntigravityGoogleIssue(agAdoptedProbe), null);
+
+  // 广播 IP + Google 非受限地区 + NotebookLM 未确认（undefined）：温和提示“地区有差异”，且不误报“AI 服务可用”
+  const agUnconfirmedProbe: ProbeResult = { ip: '79.176.52.68', countryCode: 'IL', countryName: '以色列', viaChannel: 'test', latencyMs: 262, checkedAt: Date.now() };
+  applyGoogleRegionToProbe(agUnconfirmedProbe, { countryCode: 'JP', aiSupported: undefined });
+  const agUnconfirmedIssue = describeAntigravityGoogleIssue(agUnconfirmedProbe);
+  assert.equal(agUnconfirmedIssue?.severity, 'notice');
+  assert.equal(agUnconfirmedIssue?.aiServiceLabel, '待确认');
+  assert.match(agUnconfirmedIssue?.description || '', /待确认/);
+  assert.doesNotMatch(agUnconfirmedIssue?.description || '', /AI 服务可用/);
+  assert.match(agUnconfirmedIssue?.confirmMessage || '', /待确认/);
+  assert.doesNotMatch(agUnconfirmedIssue?.confirmMessage || '', /AI 服务可用/);
+
+  const agBroadcastDiff = buildAntigravityHeroModel({
+    ...baseUiSnap,
+    antigravityState: { ...baseUiSnap.antigravityState, nodeProbe: agUnconfirmedProbe },
+  }, { isSwitchingNode: false });
+  assert.equal(agBroadcastDiff.tone, 'warn');
+  assert.match(agBroadcastDiff.badgeText, /地区有差异/);
+  assert.doesNotMatch(agBroadcastDiff.badgeText, /地区受限/);
+  assert.match(agBroadcastDiff.description, /广播 IP/);
+  assert.doesNotMatch(agBroadcastDiff.description, /送中/);
+
+  // Google 识别受限地区且 NotebookLM 未确认时，仍按受限地区阻断
+  const agRestrictedSame: ProbeResult = { ip: '203.0.113.8', countryCode: 'HK', countryName: '中国香港', viaChannel: 'test', latencyMs: 120, checkedAt: Date.now() };
+  applyGoogleRegionToProbe(agRestrictedSame, { countryCode: 'HK', aiSupported: undefined });
+  assert.ok(agRestrictedSame.regionMismatchDetail);
+  const agRestrictedSameIssue = describeAntigravityGoogleIssue(agRestrictedSame);
+  assert.equal(agRestrictedSameIssue?.severity, 'restricted');
+  assert.equal(agRestrictedSameIssue?.googleRegionLabel, '中国香港（受限）');
+
+  // Cloudflare 与 Google 均未能确认地区（UNKNOWN）时，不得显示“检测通过”，且不传无效国旗码、终端分类为 unconfirmed
+  const agUnknownProbe: ProbeResult = { ip: '203.0.113.9', countryCode: 'UNKNOWN', countryName: '未知地区', viaChannel: 'test', latencyMs: 110, checkedAt: Date.now() };
+  applyGoogleRegionToProbe(agUnknownProbe, { aiSupported: true });
+  assert.match(agUnknownProbe.regionMismatchDetail || '', /未能确认/);
+  assert.equal(describeAntigravityGoogleIssue(agUnknownProbe)?.severity, 'unconfirmed');
+  const agUnknownHero = buildAntigravityHeroModel({
+    ...baseUiSnap,
+    antigravityState: { ...baseUiSnap.antigravityState, nodeProbe: agUnknownProbe },
+  }, { isSwitchingNode: false });
+  assert.equal(agUnknownHero.tone, 'warn');
+  assert.equal(agUnknownHero.flagCode, null);
+  assert.match(agUnknownHero.badgeText, /地区未确认/);
+  assert.doesNotMatch(agUnknownHero.badgeText, /检测通过/);
+
+  // 地区一致但 NotebookLM 未完成（googleAiSupported === undefined）时，AI 服务显示“待确认”而非“均已核验通过”
+  const agSameRegionAiPending: ProbeResult = { ip: '79.176.52.68', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 180, checkedAt: Date.now(), googleCountryCode: 'JP', googleCountryName: '日本', googleAiSupported: undefined, regionMismatchDetail: null };
+  const agSameRegionAiPendingHero = buildAntigravityHeroModel({
+    ...baseUiSnap,
+    antigravityState: { ...baseUiSnap.antigravityState, nodeProbe: agSameRegionAiPending },
+  }, { isSwitchingNode: false });
+  assert.equal(agSameRegionAiPendingHero.tone, 'ok');
+  assert.equal(agSameRegionAiPendingHero.checks[2].value, '待确认');
+  assert.equal(agSameRegionAiPendingHero.checks[2].state, 'muted');
+  assert.match(agSameRegionAiPendingHero.description, /待确认/);
+  assert.doesNotMatch(agSameRegionAiPendingHero.description, /AI 服务均已核验通过/);
+
+  // Google 主结果与 Cloudflare 均为 JP，仅 YouTube 次要 altCountryCode 为 US 且 AI 可用时，保留 JP 不误改美国
+  const agPrimaryWins: ProbeResult = { ip: '79.176.52.68', countryCode: 'JP', countryName: '日本', viaChannel: 'test', latencyMs: 180, checkedAt: Date.now() };
+  applyGoogleRegionToProbe(agPrimaryWins, { countryCode: 'JP', altCountryCode: 'US', aiSupported: true });
+  assert.equal(agPrimaryWins.countryCode, 'JP');
+  assert.equal(agPrimaryWins.googleCountryCode, 'JP');
+  assert.equal(agPrimaryWins.regionMismatchDetail, null);
   const agKernelErr = buildAntigravityHeroModel({
     ...baseUiSnap,
     privateChannels: { ...baseUiSnap.privateChannels, antigravity: { ...baseUiSnap.privateChannels.antigravity, phase: 'error', error: '端口 27898 已被占用' } },

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import * as esbuild from 'esbuild';
 import { createServer } from 'vite';
-import { getElectronEsbuildOptions, syncBundledMmdb } from './build-electron.mjs';
+import { getElectronEsbuildOptions } from './build-electron.mjs';
 import { compileGuardCliShim } from './compile-cli-shim.mjs';
 import { rootDir } from './script-utils.mjs';
 
@@ -16,7 +16,6 @@ async function startDev() {
   const devUrl = `http://localhost:${typeof addr === 'object' && addr ? addr.port : 5179}`;
   console.log(`[Dev] Vite renderer ready at ${devUrl}`);
 
-  syncBundledMmdb();
   compileGuardCliShim(path.join(rootDir, 'dist-electron'));
   const esbuildCtx = await esbuild.context(getElectronEsbuildOptions());
   await esbuildCtx.watch();

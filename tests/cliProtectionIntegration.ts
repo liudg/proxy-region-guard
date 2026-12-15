@@ -99,11 +99,8 @@ async function run(): Promise<void> {
   const coreDir = path.join(root, 'core');
   stageMihomoCore(coreDir);
   const geo = new GeoIpService();
-  await geo.init(process.cwd());
 
   const jpIpPrimary = '1.0.16.1', jpIpDrifted = '1.0.16.2';
-  assert.equal(geo.lookupOfflineStrict(jpIpPrimary).countryCode, 'JP');
-  assert.equal(geo.lookupOfflineStrict(jpIpDrifted).countryCode, 'JP');
 
   let currentExitIp = jpIpPrimary, currentExitLoc = 'JP', traceDelayMs = 0;
   let upstreamAnthropicApiHits = 0, upstreamClaudeDomainHits = 0, upstreamRealNativeClaudeConnects = 0, localLoopbackDirectHits = 0;
@@ -114,6 +111,11 @@ async function run(): Promise<void> {
     const host = String(req.headers.host || '').split(':')[0].toLowerCase(), reqUrl = req.url || '/';
     if (host === 'claude.ai' || host === 'api.anthropic.com' || host.endsWith('.claudeusercontent.com')) upstreamClaudeDomainHits++;
     if (host === 'api.anthropic.com') upstreamAnthropicApiHits++;
+    if (host === 'ipwho.is' || host === 'ipinfo.io' || host === 'api.country.is' || host === 'ipapi.co') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      const rawIp = decodeURIComponent(reqUrl.split('?')[0].replace(/^\/|\/json\/?$/g, ''));
+      return void res.end(JSON.stringify(host === 'ipwho.is' || host === 'ipapi.co' ? { success: true, ip: rawIp, country_code: currentExitLoc } : { ip: rawIp, country: currentExitLoc }));
+    }
     if (reqUrl.startsWith('/cdn-cgi/trace')) {
       if (traceDelayMs > 0) await delay(traceDelayMs);
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -170,6 +172,7 @@ async function run(): Promise<void> {
       'claude.ai': '198.51.100.10', 'api.anthropic.com': '198.51.100.10', 'bridge.claudeusercontent.com': '198.51.100.10',
       'claude-proxy-verify.invalid': '198.51.100.77', 'ipv4.icanhazip.com': '198.51.100.10', 'checkip.amazonaws.com': '198.51.100.10',
       'api.ipify.org': '198.51.100.10', 'cp.cloudflare.com': '198.51.100.10', 'ident.me': '198.51.100.10', 'codex-echo.local': '198.51.100.10',
+      'ipwho.is': '198.51.100.10', 'ipinfo.io': '198.51.100.10', 'api.country.is': '198.51.100.10', 'ipapi.co': '198.51.100.10',
     },
   });
 
@@ -475,9 +478,13 @@ async function run(): Promise<void> {
       await until(() => coordinator!.cliSessions.getActiveSessionCount('claude') === 0, 3000, 40);
     }
 
+    const hostPathWithoutOtherShims = (process.env.PATH || '').split(';').filter((entry) => {
+      const cleaned = entry.trim().replace(/^"+|"+$/g, '');
+      return Boolean(cleaned) && !fs.existsSync(path.join(cleaned, 'claude.policy.json'));
+    }).join(';');
     const hostNativeClaudePath = coordinator.cliShims.inspectCommandsStatus({
       userDataDir: root, claudeCliEnabled: true, antigravityCliEnabled: false, activeClaudeCommands: new Map(),
-      activeDedicatedCommands: new Map(), pathEnvOverride: `${shimsDir};${process.env.PATH || ''}`,
+      activeDedicatedCommands: new Map(), pathEnvOverride: `${shimsDir};${hostPathWithoutOtherShims}`,
     }).claudeCli.detectedTargetPath;
     const realCliBinPrefix = `${canonicalizeWinFsPathLower(realCliBinDir)}\\`;
     if (hostNativeClaudePath && fs.existsSync(hostNativeClaudePath) && !canonicalizeWinFsPathLower(hostNativeClaudePath).startsWith(realCliBinPrefix)) {
@@ -486,7 +493,7 @@ async function run(): Promise<void> {
       const linkedExe = path.join(isolatedRealBinDir, 'claude-code.exe');
       try { fs.linkSync(hostNativeClaudePath, linkedExe); } catch { fs.copyFileSync(hostNativeClaudePath, linkedExe); }
       const realClaudeEnv: NodeJS.ProcessEnv = {
-        ...process.env, PATH: `${shimsDir};${isolatedRealBinDir};${process.env.PATH || ''}`, CLAUDE_CONFIG_DIR: isolatedClaudeCfgDir,
+        ...process.env, PATH: `${shimsDir};${isolatedRealBinDir};${hostPathWithoutOtherShims}`, CLAUDE_CONFIG_DIR: isolatedClaudeCfgDir,
         ANTHROPIC_API_KEY: 'sk-ant-api03-guard-isolated-regression-dummy', ANTHROPIC_BASE_URL: 'https://claude-proxy-verify.invalid',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', NODE_EXTRA_CA_CERTS: tlsCertPath, SSL_CERT_FILE: tlsCertPath,
       };

@@ -253,7 +253,7 @@ async function main() {
     const stagedAppDir = path.join(buildStagingRoot, APP_DIST_DIR_NAME);
     copyDirFiltered(electronDistDir, stagedAppDir);
 
-    console.log('3/7 正在打包应用核心代码 (app.asar) 与离线 GeoIP 数据库...');
+    console.log('3/7 正在打包应用核心代码 (app.asar) 与私有内核...');
     const stageAsarSrcDir = path.join(buildStagingRoot, '.stage-app');
     fs.mkdirSync(path.join(stageAsarSrcDir, 'dist-electron'), { recursive: true });
     fs.writeFileSync(path.join(stageAsarSrcDir, 'package.json'), JSON.stringify({
@@ -283,10 +283,6 @@ async function main() {
     await asar.createPackage(stageAsarSrcDir, asarOutPath);
     fs.rmSync(stageAsarSrcDir, { recursive: true, force: true });
 
-    const mmdbSrc = path.join(rootDir, 'resources', 'geolite2-country.mmdb');
-    if (!fs.existsSync(mmdbSrc)) throw new Error(`未找到离线 GeoIP 数据库: ${mmdbSrc}`);
-    const mmdbOutPath = path.join(targetResourcesDir, 'geolite2-country.mmdb');
-    fs.copyFileSync(mmdbSrc, mmdbOutPath);
     fs.copyFileSync(installerOpsPath, path.join(targetResourcesDir, 'guard-installer-ops.ps1'));
     fs.writeFileSync(path.join(targetResourcesDir, 'shell-meta.json'), JSON.stringify({ shellVersion: appVersion, electronVersion }, null, 2), 'utf-8');
 
@@ -295,14 +291,13 @@ async function main() {
     fs.renameSync(path.join(stagedAppDir, 'electron.exe'), stagedDestExe);
     await stampExeResourcesWithRetry(stagedDestExe, icoPath, windowsNumericVersion, appVersion);
 
-    const zipName = `ProxyRegionGuard-v${appVersion}-win32-x64.zip`, asarGzName = `app-v${appVersion}.asar.gz`, mmdbGzName = 'geolite2-country.mmdb.gz';
+    const zipName = `ProxyRegionGuard-v${appVersion}-win32-x64.zip`, asarGzName = `app-v${appVersion}.asar.gz`;
     const installerBaseName = `ProxyRegionGuard-Setup-v${appVersion}-win32-x64`, installerExeName = `${installerBaseName}.exe`;
-    const stagedZipPath = path.join(buildStagingRoot, zipName), stagedAsarGzPath = path.join(buildStagingRoot, asarGzName), stagedMmdbGzPath = path.join(buildStagingRoot, mmdbGzName);
+    const stagedZipPath = path.join(buildStagingRoot, zipName), stagedAsarGzPath = path.join(buildStagingRoot, asarGzName);
     console.log(`5/7 正在并行构建安装程序 (${skipInstaller ? '已跳过' : installerExeName})、全量更新包 (${zipName}) 与增量热更包...`);
-    const [, asarStats, mmdbStats, stagedInstallerPath] = await Promise.all([
+    const [, asarStats, stagedInstallerPath] = await Promise.all([
       createUtf8ZipArchiveAsync(stagedAppDir, stagedZipPath),
       gzipFileAsync(asarOutPath, stagedAsarGzPath),
-      gzipFileAsync(mmdbOutPath, stagedMmdbGzPath),
       skipInstaller
         ? Promise.resolve('')
         : buildWindowsInstallerAsync({
@@ -319,7 +314,6 @@ async function main() {
       schemaVersion: 2, version: appVersion, publishedAt: new Date().toISOString(), electronVersion, minNativeShellVersion,
       mihomo: coreManifest, notes: String(releaseNotes || '').replace(/\r\n/g, '\n').trim(),
       asar: { name: asarGzName, url: `${dlBase}/${asarGzName}`, ...asarStats },
-      mmdb: { name: mmdbGzName, url: `${dlBase}/${mmdbGzName}`, ...mmdbStats },
       fullZip: { name: zipName, url: `${dlBase}/${zipName}`, size: zipStats.size, sha256: zipStats.sha256 },
     };
     validateUpdateManifestStructure({ ...unsignedManifest, signature: '' });
@@ -366,7 +360,6 @@ async function main() {
     const publishAssets = [
       [stagedZipPath, zipName],
       [stagedAsarGzPath, asarGzName],
-      [stagedMmdbGzPath, mmdbGzName],
       [stagedLatestPath, 'latest.json'],
       ...(stagedInstallerPath ? [[stagedInstallerPath, installerExeName]] : []),
     ];
@@ -378,7 +371,7 @@ async function main() {
     fs.rmSync(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 
     if (!outDirArg) {
-      const keep = new Set([APP_DIST_DIR_NAME, zipName, asarGzName, mmdbGzName, 'latest.json', path.basename(buildStagingRoot), ...(stagedInstallerPath ? [installerExeName] : [])]);
+      const keep = new Set([APP_DIST_DIR_NAME, zipName, asarGzName, 'latest.json', path.basename(buildStagingRoot), ...(stagedInstallerPath ? [installerExeName] : [])]);
       if (resolvedNotesFile && path.dirname(resolvedNotesFile).toLowerCase() === releaseRoot.toLowerCase()) keep.add(path.basename(resolvedNotesFile));
       for (const entry of fs.readdirSync(releaseRoot)) {
         if (!keep.has(entry)) fs.rmSync(path.join(releaseRoot, entry), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

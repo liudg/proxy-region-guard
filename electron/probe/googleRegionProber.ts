@@ -1,6 +1,6 @@
 import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import * as net from 'node:net';
-import { getCountryNameZh, isValidIsoCountryCode, normalizeIsoCountryCode } from '../../src/shared/countries';
+import { getCountryNameZh, GOOGLE_RESTRICTED_CODES, isValidIsoCountryCode, normalizeIsoCountryCode } from '../../src/shared/countries';
 import { normalizeIpAddress } from '../../src/shared/probeValidation';
 import { ProbeResult } from '../../src/shared/types';
 import { ProxyHttpResponse, requestHttpViaProxy, requestTextViaProxy } from '../net';
@@ -137,32 +137,72 @@ export async function probeGoogleRegionViaProxy(proxyUrl: string | null, signal?
 }
 
 export function applyGoogleRegionToProbe(probe: ProbeResult, googleRes: GoogleRegionProbeResult | null): void {
-  const baseCode = probe.countryCode.toUpperCase();
-  if (!isValidIsoCountryCode(baseCode)) return;
   probe.googleCountryCode = undefined;
   probe.googleCountryName = undefined;
   probe.googleAiSupported = undefined;
   probe.regionMismatchDetail = null;
-  const googleCode = googleRes
-    ? (googleRes.countryCode && googleRes.countryCode !== baseCode ? googleRes.countryCode : googleRes.altCountryCode && googleRes.altCountryCode !== baseCode ? googleRes.altCountryCode : googleRes.countryCode ?? googleRes.altCountryCode)
-    : undefined;
+  let baseCode = isValidIsoCountryCode(probe.countryCode) ? probe.countryCode.toUpperCase() : '';
+  const gPrimary = isValidIsoCountryCode(googleRes?.countryCode) ? googleRes!.countryCode!.toUpperCase() : undefined;
+  const gAlt = isValidIsoCountryCode(googleRes?.altCountryCode) ? googleRes!.altCountryCode!.toUpperCase() : undefined;
+  const googleCode =
+    gPrimary && GOOGLE_RESTRICTED_CODES.has(gPrimary) ? gPrimary
+    : gAlt && GOOGLE_RESTRICTED_CODES.has(gAlt) ? gAlt
+    : gPrimary ?? gAlt;
   if (googleRes) probe.googleAiSupported = googleRes.aiSupported;
-  if (googleCode && isValidIsoCountryCode(googleCode)) {
-    probe.googleCountryCode = googleCode;
-    probe.googleCountryName = getCountryNameZh(googleCode);
+  const aiUnsupported = probe.googleAiSupported === false;
+  const aiConfirmedOk = probe.googleAiSupported === true;
+
+  if (!googleCode) {
+    if (aiUnsupported) {
+      probe.regionMismatchDetail = baseCode
+        ? `线路出口为 ${probe.countryName} (${baseCode})，但 NotebookLM 判定当前节点地区不受支持（疑似受限地区节点）`
+        : 'NotebookLM 判定当前节点地区不受支持（疑似受限地区节点）';
+    } else if (!baseCode) {
+      probe.regionMismatchDetail = '未能确认线路出口与 Google 识别地区，请重测或更换线路';
+    }
+    return;
   }
-  const mismatch = Boolean(probe.googleCountryCode && probe.googleCountryCode !== baseCode), aiUnsupported = probe.googleAiSupported === false;
-  if (mismatch && probe.googleCountryCode) {
-    probe.regionMismatchDetail = `离线库为 ${probe.countryName} (${baseCode})，但 Google 实际识别为 ${probe.googleCountryName} (${probe.googleCountryCode})${aiUnsupported ? '，且 NotebookLM 判定该地区不受支持' : ''}（疑似假${probe.countryName}/送中节点）`;
+
+  probe.googleCountryCode = googleCode;
+  probe.googleCountryName = getCountryNameZh(googleCode);
+  const isCn = googleCode === 'CN';
+  const isRestricted = GOOGLE_RESTRICTED_CODES.has(googleCode);
+
+  // Google 实测为非受限地区且 AI 服务确认可用时，直接采用 Google 实测地区（消除广播 IP / 边缘 POP 误报）
+  if (!isRestricted && aiConfirmedOk) {
+    probe.countryCode = googleCode;
+    probe.countryName = probe.googleCountryName;
+    return;
+  }
+
+  if (!baseCode) {
+    baseCode = googleCode;
+    probe.countryCode = googleCode;
+    probe.countryName = probe.googleCountryName;
+  }
+  const mismatch = googleCode !== baseCode;
+
+  if (mismatch) {
+    if (isCn) {
+      probe.regionMismatchDetail = `线路出口为 ${probe.countryName} (${baseCode})，但 Google 实际识别为 ${probe.googleCountryName} (${googleCode})${aiUnsupported ? '，且 NotebookLM 判定该地区不受支持' : ''}（疑似送中节点）`;
+    } else if (aiUnsupported) {
+      probe.regionMismatchDetail = `线路出口为 ${probe.countryName} (${baseCode})，但 Google 实际识别为 ${probe.googleCountryName} (${googleCode})，且 NotebookLM 判定该地区不受支持`;
+    } else if (isRestricted) {
+      probe.regionMismatchDetail = `线路出口为 ${probe.countryName} (${baseCode})，但 Google 实际识别为 ${probe.googleCountryName} (${googleCode})（受限地区）`;
+    } else {
+      probe.regionMismatchDetail = `线路出口为 ${probe.countryName} (${baseCode})，但 Google 实际识别为 ${probe.googleCountryName} (${googleCode})（常见于广播 IP 或跨区路由）`;
+    }
   } else if (aiUnsupported) {
-    probe.regionMismatchDetail = probe.googleCountryCode
-      ? `Google 识别地区为 ${probe.googleCountryName} (${probe.googleCountryCode})，但 NotebookLM 判定当前节点地区不受支持`
-      : `离线库为 ${probe.countryName} (${baseCode})，但 NotebookLM 判定当前节点地区不受支持（疑似送中或受限地区节点）`;
+    probe.regionMismatchDetail = `Google 识别地区为 ${probe.googleCountryName} (${googleCode})，但 NotebookLM 判定当前节点地区不受支持`;
+  } else if (isRestricted) {
+    probe.regionMismatchDetail = isCn
+      ? `Google 实际识别为 ${probe.googleCountryName} (${googleCode})（疑似送中节点）`
+      : `Google 实际识别为 ${probe.googleCountryName} (${googleCode})，该地区属于 Google AI 受限地区`;
   }
 }
 
 export async function verifyAntigravityGoogleRegion(proxyUrl: string | null, probe: ProbeResult, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted || !isValidIsoCountryCode(probe.countryCode.toUpperCase())) return;
+  if (signal?.aborted) return;
   const googleRes = await probeGoogleRegionViaProxy(proxyUrl, signal);
   if (!signal?.aborted) applyGoogleRegionToProbe(probe, googleRes);
 }

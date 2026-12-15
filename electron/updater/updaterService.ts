@@ -235,8 +235,10 @@ export class UpdaterService {
   }
 
   private handlePostUpdateStartupFlags(argv: string[]): void {
+    let completedUpdate = false;
     for (const arg of argv) {
       if (arg.startsWith('--updated-from=')) {
+        completedUpdate = true;
         const fromVer = arg.slice('--updated-from='.length).trim();
         if (fromVer && fromVer !== this.currentVersion) this.host.recordExternalLog('success', `🎉 已成功完成版本更新：v${fromVer} → v${this.currentVersion}`);
       } else if (arg.startsWith('--update-rolled-back=')) {
@@ -247,7 +249,13 @@ export class UpdaterService {
     if (this.bakCleanupTimer) clearTimeout(this.bakCleanupTimer);
     this.bakCleanupTimer = setTimeout(() => {
       this.bakCleanupTimer = null;
-      for (const bakPath of [path.join(this.resourcesDir, 'app.asar.bak'), path.join(this.resourcesDir, 'geolite2-country.mmdb.bak'), `${this.exePath}.bak`]) {
+      const cleanupPaths = [
+        path.join(this.resourcesDir, 'app.asar.bak'),
+        path.join(this.resourcesDir, 'geolite2-country.mmdb.bak'),
+        `${this.exePath}.bak`,
+        ...(this.isPackaged && completedUpdate ? [path.join(this.resourcesDir, 'geolite2-country.mmdb')] : []),
+      ];
+      for (const bakPath of cleanupPaths) {
         try { if (rawFs.existsSync(bakPath)) rawFs.rmSync(bakPath, { force: true }); } catch { /* ignore */ }
       }
       void cleanupObsoleteStagingDirs(this.stagingRootDir, this.currentVersion);

@@ -14,6 +14,7 @@ export const CURRENT_UPDATE_MANIFEST_SCHEMA_VERSION = 2;
 export interface UpdateReleaseManifest {
   schemaVersion: 2; version: string; publishedAt: string; electronVersion: string; minNativeShellVersion: string;
   mihomo: { version: string; sha256: string }; notes: string;
+  /** 可选字段 mmdb 仅保留以兼容 schemaVersion 2 既有客户端签名格式，当前打包已不再下发离线库 */
   asar: SignedExtractedAssetEntry; mmdb?: SignedExtractedAssetEntry; fullZip: SignedAssetEntry; signature: string;
 }
 

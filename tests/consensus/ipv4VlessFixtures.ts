@@ -72,9 +72,15 @@ export async function createIpv4VlessTestRig(ipv4Root: string, tlsCert: string, 
   const dnsPort = dnsServer.address().port;
 
   const tlsOrigin = https.createServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+    const host = String(req.headers.host || '').split(':')[0].toLowerCase();
     const pathname = new URL(req.url || '/', 'https://127.0.0.1').pathname;
     void Promise.resolve(state.onTraceRequest?.()).catch(() => undefined).then(() => {
       if (res.destroyed) return;
+      if (host === 'ipwho.is' || host === 'ipinfo.io' || host === 'api.country.is' || host === 'ipapi.co') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        const rawIp = decodeURIComponent(pathname.replace(/^\/|\/json\/?$/g, ''));
+        return void res.end(JSON.stringify(host === 'ipwho.is' || host === 'ipapi.co' ? { success: true, ip: rawIp, country_code: 'JP' } : { ip: rawIp, country: 'JP' }));
+      }
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(pathname === '/cdn-cgi/trace' ? `fl=1f1\nh=${req.headers.host || 'claude.ai'}\nip=${state.traceReplyIp}\nloc=JP\n` : `${expectedIpv4Exit}\n`);
     });

@@ -9,7 +9,7 @@ import { ClashMonitor, isLocalPortListening, mihomoRequest, readYaml } from '../
 import { evaluateClaudeNodeProbeSafety, isProbeRegionMismatched, ProbeEngine, resolveAlertActualMismatchFields } from '../../electron/guard';
 import { PrivateProxyService } from '../../electron/kernel';
 import { requestTextViaProxy } from '../../electron/net';
-import { BUILTIN_TRACE_ENDPOINTS, MIN_CONSENSUS_MATCHES, selectProbeEndpointsForTransportHosts, TraceEndpoint } from '../../electron/probe';
+import { BUILTIN_TRACE_ENDPOINTS, MIN_CONSENSUS_MATCHES, parseTraceResponse, selectProbeEndpointsForTransportHosts, TraceEndpoint } from '../../electron/probe';
 import { ConfigStore, GeoIpService, readWindowsLocaleState } from '../../electron/system';
 import { getTargetServiceVerificationError } from '../../src/shared/probeValidation';
 import { makeNodePickerQualityKey } from '../../src/shared/nodeQuality';
@@ -26,9 +26,8 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
   const upstreamService = trackService(new PrivateProxyService(path.join(liveRoot, 'upstream-kernels'), coreDir));
   const subService = trackService(new PrivateProxyService(path.join(liveRoot, 'sub-kernels'), coreDir));
   const geo = new GeoIpService();
-  await geo.init(process.cwd());
 
-  const rig = await createConsensusRelayRig(liveRoot, tlsCert, tlsKey, geo);
+  const rig = await createConsensusRelayRig(liveRoot, tlsCert, tlsKey);
   const {
     expectedProxyIp, expectedProxyDriftedIp, expectedForeignIp, expectedProxyCountry, expectedForeignCountry,
     upstreamPort, directUpstreamPort, baseUpstreamPort, subPort, relayPort, directDelayPort, connectHopPort,
@@ -68,17 +67,22 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
 
     await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([]));
     const claudeTraceRaw = await requestTextViaProxy('https://claude.ai/cdn-cgi/trace', `http://127.0.0.1:${upstreamPort}`, 12000);
-    const proxyExitIp = extractEchoIpFromBody(claudeTraceRaw, 'cf-trace'), proxyCountry = geo.lookupOfflineStrict(proxyExitIp).countryCode;
+    const parsedClaudeTrace = parseTraceResponse(claudeTraceRaw, 'cf-trace');
+    const proxyExitIp = extractEchoIpFromBody(claudeTraceRaw, 'cf-trace');
+    const discoveryGeo = new GeoIpService();
+    const proxyCountry = (await discoveryGeo.resolveCountryStrict(proxyExitIp, { proxyUrl: `http://127.0.0.1:${upstreamPort}`, knownLoc: parsedClaudeTrace.loc })).countryCode;
     assert.equal(proxyExitIp, expectedProxyIp);
     assert.equal(proxyCountry, expectedProxyCountry);
     console.log(`独立回归上游节点就绪，主出口：${proxyExitIp} (${proxyCountry})，异国出口：${expectedForeignIp} (${expectedForeignCountry})`);
 
     const directCandidates = (await Promise.all(BUILTIN_TRACE_ENDPOINTS.map(async (ep) => {
       try {
-        const echoIp = extractEchoIpFromBody(await requestTextViaProxy(ep.url, `http://127.0.0.1:${directUpstreamPort}`, 5000), ep.format);
+        const raw = await requestTextViaProxy(ep.url, `http://127.0.0.1:${directUpstreamPort}`, 5000);
+        const parsed = parseTraceResponse(raw, ep.format);
+        const echoIp = extractEchoIpFromBody(raw, ep.format);
         if (!echoIp) return null;
-        const offlineGeo = geo.lookupOfflineStrict(echoIp);
-        return offlineGeo.countryCode !== proxyCountry ? { endpoint: ep, host: new URL(ep.url).hostname, countryCode: offlineGeo.countryCode } : null;
+        const resolvedGeo = await discoveryGeo.resolveCountryStrict(echoIp, { proxyUrl: `http://127.0.0.1:${directUpstreamPort}`, knownLoc: parsed.loc });
+        return resolvedGeo.countryCode !== proxyCountry ? { endpoint: ep, host: new URL(ep.url).hostname, countryCode: resolvedGeo.countryCode } : null;
       } catch { return null; }
     }))).filter((i): i is { endpoint: TraceEndpoint; host: string; countryCode: string } => i !== null);
     assert.ok(directCandidates.length >= 2);
@@ -118,9 +122,9 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
     const trackedGeo = new Proxy(geo, {
       get(target, prop, receiver) {
         const val = Reflect.get(target, prop, receiver);
-        if ((prop === 'lookupOfflineStrict' || prop === 'lookup') && typeof val === 'function') {
-          return (...args: unknown[]) => {
-            const res = (val as (...a: unknown[]) => { countryCode: string; countryName: string }).apply(target, args);
+        if (prop === 'resolveCountryStrict' && typeof val === 'function') {
+          return async (...args: unknown[]) => {
+            const res = await (val as (...a: unknown[]) => Promise<{ countryCode: string; countryName: string }>).apply(target, args);
             onSubGeoLookup?.(res.countryCode);
             return res;
           };
@@ -247,6 +251,54 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
           assert.ok(getTargetServiceVerificationError(aiUnsupProbe, 'antigravity'));
 
           rig.state.proxyNotebookDomainMigrationHits = 0;
+          rig.state.proxyGoogleMode = 'cross-region-ai-supported';
+          const crossRegionOkProbe = (await agConflictEngine.probeAntigravityNodeNow()).antigravityState.nodeProbe;
+          assert.equal(crossRegionOkProbe?.countryCode, 'US');
+          assert.equal(crossRegionOkProbe?.googleCountryCode, 'US');
+          assert.equal(crossRegionOkProbe?.googleAiSupported, true);
+          assert.equal(crossRegionOkProbe?.regionMismatchDetail, null);
+          assert.equal(getTargetServiceVerificationError(crossRegionOkProbe, 'antigravity'), null);
+
+          rig.state.proxyGoogleMode = 'cross-region-ai-unconfirmed';
+          const crossRegionUnconfirmedProbe = (await agConflictEngine.probeAntigravityNodeNow()).antigravityState.nodeProbe;
+          assert.equal(crossRegionUnconfirmedProbe?.countryCode, proxyCountry);
+          assert.equal(crossRegionUnconfirmedProbe?.googleCountryCode, 'US');
+          assert.equal(crossRegionUnconfirmedProbe?.googleAiSupported, undefined);
+          assert.match(crossRegionUnconfirmedProbe?.regionMismatchDetail || '', /广播 IP/);
+          assert.doesNotMatch(crossRegionUnconfirmedProbe?.regionMismatchDetail || '', /送中/);
+
+          // Cloudflare 不可用时，Antigravity 不调用第三方 GeoIP，直接以 Google 实测地区为准（消除广播 IP 误判）
+          const geoHitsBeforeAgCfOff = rig.state.onlineGeoLookupHits;
+          rig.state.proxyCloudflareDisabled = true;
+          rig.state.onlineGeoMode = 'broadcast-stale-il';
+          rig.state.proxyGoogleMode = 'normal';
+          const cfOffBroadcastProbe = (await agConflictEngine.probeAntigravityNodeNow()).antigravityState.nodeProbe;
+          assert.equal(rig.state.onlineGeoLookupHits, geoHitsBeforeAgCfOff, 'Antigravity 探测不得调用第三方在线 GeoIP');
+          assert.equal(cfOffBroadcastProbe?.countryCode, proxyCountry);
+          assert.equal(cfOffBroadcastProbe?.googleCountryCode, proxyCountry);
+          assert.equal(cfOffBroadcastProbe?.googleAiSupported, true);
+          assert.equal(cfOffBroadcastProbe?.regionMismatchDetail, null);
+          rig.state.proxyCloudflareDisabled = false;
+          rig.state.onlineGeoMode = 'normal';
+
+          // Cloudflare 与 Google 地区均失败但 NotebookLM 可用时，须 Fail-Closed 标为地区未确认，且轻量轮询不得复用该未知地区
+          rig.state.proxyCloudflareDisabled = true;
+          rig.state.proxyGoogleMode = 'all-region-failed-ai-ok';
+          const unknownRegionProbe = (await agConflictEngine.probeAntigravityNodeNow()).antigravityState.nodeProbe;
+          assert.equal(unknownRegionProbe?.countryCode, 'UNKNOWN');
+          assert.equal(unknownRegionProbe?.googleCountryCode, undefined);
+          assert.equal(unknownRegionProbe?.googleAiSupported, true);
+          assert.match(unknownRegionProbe?.regionMismatchDetail || '', /未能确认/);
+          assert.ok(getTargetServiceVerificationError(unknownRegionProbe, 'antigravity'));
+
+          rig.state.proxyCloudflareDisabled = false;
+          rig.state.proxyGoogleMode = 'normal';
+          const recoveredFromUnknown = (await agConflictEngine.antigravity.probeNodeNow({ lightweight: true })).antigravityState.nodeProbe;
+          assert.equal(recoveredFromUnknown?.countryCode, proxyCountry);
+          assert.equal(recoveredFromUnknown?.googleCountryCode, proxyCountry);
+          assert.equal(recoveredFromUnknown?.regionMismatchDetail, null);
+
+          rig.state.proxyNotebookDomainMigrationHits = 0;
           rig.state.proxyGoogleMode = 'normal';
           const cleanProbe = (await agConflictEngine.probeAntigravityNodeNow()).antigravityState.nodeProbe;
           assert.equal(cleanProbe?.countryCode, proxyCountry);
@@ -257,6 +309,8 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
           assert.equal(getTargetServiceVerificationError(cleanProbe, 'antigravity'), null);
         } finally {
           rig.state.proxyGoogleMode = 'normal';
+          rig.state.proxyCloudflareDisabled = false;
+          rig.state.onlineGeoMode = 'normal';
           rig.state.proxyGoogleHkRedirectFollowHits = rig.state.proxyNotebookDomainMigrationHits = 0;
         }
       } finally {
@@ -305,13 +359,19 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
         subStore.update({ claudeLockExitIp: true, claudeExclusiveGuard: false });
         subEngine.claude.sessionInitialIp = proxyExitIp;
         rig.state.proxyClaudeTraceMode = 'drift-loc-xx-then-old-ok'; rig.state.proxyClaudeTraceHits = 0;
-        const confirmedDriftSnap = await subEngine.probeClaudeNodeNow('首路部分结果已确认 IP 漂移不得被覆盖', true);
-        assert.equal(confirmedDriftSnap.claudeState.nodeProbe?.claudeTraceIp, expectedProxyDriftedIp);
-        assert.equal(rig.state.proxyClaudeTraceHits, 1);
-        const driftSafety = subEngine.evaluateClaudeSafety(true);
-        assert.equal(driftSafety.alertType, 'ip-change');
-        assert.equal(driftSafety.expectedIp, proxyExitIp);
-        assert.equal(driftSafety.actualIp, expectedProxyDriftedIp);
+        rig.state.onlineGeoDelayMs = 3500;
+        const driftHitsBefore = rig.state.onlineGeoLookupHits, driftStartedAt = Date.now();
+        try {
+          const confirmedDriftSnap = await subEngine.probeClaudeNodeNow('首路部分结果已确认 IP 漂移不得被覆盖', true);
+          assert.equal(confirmedDriftSnap.claudeState.nodeProbe?.claudeTraceIp, expectedProxyDriftedIp);
+          assert.equal(rig.state.proxyClaudeTraceHits, 1);
+          assert.ok(Date.now() - driftStartedAt < 2500, '已确认 IP 漂移时须在在线 GeoIP 查询与对冲延迟前立即短路');
+          assert.equal(rig.state.onlineGeoLookupHits, driftHitsBefore, '已短路确认 IP 漂移时不得等待额外在线 GeoIP 查询');
+          const driftSafety = subEngine.evaluateClaudeSafety(true);
+          assert.equal(driftSafety.alertType, 'ip-change');
+          assert.equal(driftSafety.expectedIp, proxyExitIp);
+          assert.equal(driftSafety.actualIp, expectedProxyDriftedIp);
+        } finally { rig.state.onlineGeoDelayMs = 0; }
 
         const activeSubEngine = subEngine, realHostLocale = await readWindowsLocaleState();
         const foreignViolatesHost = !isWindowsLocaleMatchingCountry(realHostLocale.timeZoneId, realHostLocale.regionCode, rig.expectedForeignCountry);
@@ -431,7 +491,7 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
     assert.equal(getTargetServiceVerificationError(singleOutlierProbe, 'claude'), null);
     assert.equal(isProbeRegionMismatched(singleOutlierProbe), false);
     assert.equal(singleOutlierProbe.countryCode, proxyCountry);
-    assert.equal(geo.lookupOfflineStrict(singleOutlierProbe.ip).countryCode, proxyCountry);
+    assert.equal((await geo.resolveCountryStrict(singleOutlierProbe.ip, { proxyUrl: `http://127.0.0.1:${upstreamPort}` })).countryCode, proxyCountry);
 
     // (1c) 单探测源异常且其余复核源全部断流 -> Fail-Closed
     const otherHosts = BUILTIN_TRACE_ENDPOINTS.filter((ep) => ep.registrableDomain !== direct1.endpoint.registrableDomain).map((ep) => new URL(ep.url).hostname);
@@ -474,7 +534,7 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
     const order1Alert = resolveAlertActualMismatchFields({ isClaudeSource: true, alertType: 'mismatch', expectedCode: proxyCountry, refProbe: order1Probe });
     assert.equal(order1Alert.actualCode, direct1.countryCode);
     assert.ok(order1Alert.actualIp && order1Alert.actualIp !== order1Probe.claudeTraceIp);
-    assert.equal(geo.lookupOfflineStrict(order1Alert.actualIp).countryCode, order1Alert.actualCode);
+    assert.equal((await geo.resolveCountryStrict(order1Alert.actualIp, { proxyUrl: `http://127.0.0.1:${upstreamPort}` })).countryCode, order1Alert.actualCode);
 
     await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([`DOMAIN,${direct1.host},${foreignTarget}`, `DOMAIN,${direct2.host},${foreignTarget}`, ...proxySideHosts.map((h) => `DOMAIN,${h},test-delay`)]));
     const order2Probe = (await subEngine.probeClaudeNodeNow('跨国分流顺序二', true)).claudeState.nodeProbe!;
@@ -482,7 +542,77 @@ export async function verifyMultiSourceConsensus(coreDir: string): Promise<void>
     const order2Alert = resolveAlertActualMismatchFields({ isClaudeSource: true, alertType: 'mismatch', expectedCode: proxyCountry, refProbe: order2Probe });
     assert.equal(order2Alert.actualCode, direct1.countryCode);
     assert.ok(order2Alert.actualIp && order2Alert.actualIp !== order2Probe.claudeTraceIp);
-    assert.equal(geo.lookupOfflineStrict(order2Alert.actualIp).countryCode, order2Alert.actualCode);
+    assert.equal((await geo.resolveCountryStrict(order2Alert.actualIp, { proxyUrl: `http://127.0.0.1:${upstreamPort}` })).countryCode, order2Alert.actualCode);
+
+    // (1e-2) 广播 IP 同 IP 归并（纯 IP 源先返回且旧缓存/在线库为 IL，Claude/CF 实时返回 JP 时不得误杀）
+    const cfTraceHosts = BUILTIN_TRACE_ENDPOINTS.filter((ep) => ep.format === 'cf-trace').map((ep) => new URL(ep.url).hostname);
+    const plainIpHosts = BUILTIN_TRACE_ENDPOINTS.filter((ep) => ep.format === 'plain-ip').map((ep) => new URL(ep.url).hostname);
+    assert.ok(cfTraceHosts.length >= 2 && plainIpHosts.length >= 2);
+    const broadcastGeo = new GeoIpService();
+    broadcastGeo.remember(expectedProxyIp, 'IL', 'online');
+    const broadcastStore = new ConfigStore();
+    broadcastStore.update({ selectedClashNode: '五源标准节点', selectedClashProfileUid: 'reduced-prof', selectedClashProfileName: '受限源测试订阅', dedicatedProxyPort: subPort, claudeExclusiveGuard: false, claudeForceIpv4: false });
+    const broadcastEngine = new ProbeEngine(broadcastStore, broadcastGeo, new ClashMonitor(subVergeDir), subService);
+    try {
+      rig.state.relayMode = 'delay-target-short';
+      rig.state.onlineGeoMode = 'broadcast-stale-il';
+      await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig(['DOMAIN,claude.ai,test-delay', ...cfTraceHosts.map((h) => `DOMAIN,${h},test-delay`)]));
+      const broadcastSnap = await broadcastEngine.probeClaudeNodeNow('广播 IP 同 IP 归并复核', true);
+      const broadcastProbe = broadcastSnap.claudeState.nodeProbe;
+      assert.ok(broadcastProbe && getTargetServiceVerificationError(broadcastProbe, 'claude') === null, broadcastSnap.claudeState.nodeProbeError || '同 IP 广播节点应以实时 loc=JP 通过');
+      assert.equal(broadcastProbe.countryCode, proxyCountry);
+      assert.equal(broadcastProbe.regionMismatchDetail, null);
+      assert.equal(broadcastGeo.lookup(expectedProxyIp).countryCode, proxyCountry);
+
+      // (1e-2b) Claude 返回另一出口 IP (JP)，纯 IP 源先凭旧缓存 IL 产生异议时，不得提前取消仍在途的 Cloudflare 实时纠偏探测
+      broadcastGeo.clearCache();
+      broadcastGeo.remember(expectedProxyIp, 'IL', 'online');
+      rig.state.proxyClaudeTraceMode = 'drifted-ip-jp';
+      await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig(cfTraceHosts.map((h) => `DOMAIN,${h},test-delay`)));
+      const delayedCfCorrectSnap = await broadcastEngine.probeClaudeNodeNow('延迟 CF 实时结果纠正旧缓存异议', true);
+      const delayedCfProbe = delayedCfCorrectSnap.claudeState.nodeProbe;
+      assert.ok(delayedCfProbe && getTargetServiceVerificationError(delayedCfProbe, 'claude') === null, delayedCfCorrectSnap.claudeState.nodeProbeError || '在途 CF 实时 JP 应纠正旧缓存 IL 异议');
+      assert.equal(delayedCfProbe.countryCode, proxyCountry);
+      assert.equal(delayedCfProbe.regionMismatchDetail, null);
+      assert.equal(broadcastGeo.lookup(expectedProxyIp).countryCode, proxyCountry);
+
+      // (1e-2c) 多纯 IP 源命中不同出口的旧缓存 JP、仅剩 1 个在途 CF 实测为 US 时，不得提前结束放行
+      broadcastGeo.clearCache();
+      broadcastGeo.remember(expectedForeignIp, proxyCountry, 'online');
+      rig.state.proxyClaudeTraceMode = 'normal';
+      rig.state.onlineGeoMode = 'normal';
+      await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([
+        `DOMAIN,${plainIpHosts[0]},${foreignTarget}`,
+        `DOMAIN,${plainIpHosts[1]},${foreignTarget}`,
+        `DOMAIN,${cfTraceHosts[1]},test-direct-delay`,
+      ]));
+      const staleCacheSplitProbe = (await broadcastEngine.probeClaudeNodeNow('禁止旧缓存早停取消在途 CF 实测', true)).claudeState.nodeProbe;
+      assert.ok(staleCacheSplitProbe && isProbeRegionMismatched(staleCacheSplitProbe), '必须等待在途 CF 返回真实 US 并拦截跨国分流');
+      assert.equal(broadcastGeo.lookup(expectedForeignIp).countryCode, expectedForeignCountry);
+    } finally {
+      rig.state.proxyClaudeTraceMode = 'normal';
+      rig.state.onlineGeoMode = 'normal';
+      broadcastEngine.stop();
+      await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([]));
+    }
+
+    // (1e-3) 跨源分流返回不同出口 IP 且在线归属全部失败时须 Fail-Closed，不得依据其余匹配源放行
+    const unresolvedGeo = new GeoIpService();
+    const unresolvedStore = new ConfigStore();
+    unresolvedStore.update({ selectedClashNode: '五源标准节点', selectedClashProfileUid: 'reduced-prof', selectedClashProfileName: '受限源测试订阅', dedicatedProxyPort: subPort, claudeExclusiveGuard: false, claudeForceIpv4: false });
+    const unresolvedEngine = new ProbeEngine(unresolvedStore, unresolvedGeo, new ClashMonitor(subVergeDir), subService);
+    try {
+      rig.state.onlineGeoMode = 'fail-all';
+      await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig(plainIpHosts.map((h) => `DOMAIN,${h},${foreignTarget}`)));
+      const unresolvedSnap = await unresolvedEngine.probeClaudeNodeNow('不同出口 IP 在线归属失败 Fail-Closed', true);
+      assert.equal(unresolvedSnap.claudeState.nodeProbe, null);
+      assert.equal(unresolvedSnap.claudeState.canLaunch, false);
+      assert.match(unresolvedSnap.claudeState.nodeProbeError || '', /发现不同出口 IP.*归属未确认/);
+    } finally {
+      rig.state.onlineGeoMode = 'normal';
+      unresolvedEngine.stop();
+      await reloadKernelConfig(upLease.endpoint, makeUpstreamConfig([]));
+    }
 
     // (1f) 时区同步前后的 Claude 状态策略校验
     const localeStore = new ConfigStore();

@@ -19,6 +19,7 @@ for (const pair of 'MO:中国澳门|IT:意大利|ES:西班牙|PL:波兰|AT:奥�
 }
 
 const NON_COUNTRY_CODES = new Set(['UNKNOWN', 'XX', 'T1', 'EU', 'AP', 'A1', 'A2', 'O1', 'ZZ']);
+export const GOOGLE_RESTRICTED_CODES = new Set(['CN', 'HK', 'MO', 'RU', 'BY', 'IR', 'KP', 'CU', 'SY']);
 const ISO_ALPHA3_TO_ALPHA2: Record<string, string> = Object.fromEntries(
   'USA:US|JPN:JP|SGP:SG|HKG:HK|TWN:TW|KOR:KR|GBR:GB|DEU:DE|NLD:NL|FRA:FR|CAN:CA|AUS:AU|MYS:MY|THA:TH|VNM:VN|PHL:PH|IDN:ID|IND:IN|TUR:TR|RUS:RU|BRA:BR|ARG:AR|CHE:CH|SWE:SE|IRL:IE|ARE:AE|CHN:CN|MAC:MO|ITA:IT|ESP:ES|POL:PL|AUT:AT|BEL:BE|DNK:DK|FIN:FI|NOR:NO|PRT:PT|CZE:CZ|HUN:HU|ROU:RO|UKR:UA|ISR:IL|SAU:SA|ZAF:ZA|MEX:MX|CHL:CL|COL:CO|PER:PE|NZL:NZ|PAK:PK|BGD:BD|KHM:KH|MMR:MM|LAO:LA|PRK:KP|MNG:MN|KAZ:KZ'
     .split('|').map((s) => s.split(':') as [string, string])

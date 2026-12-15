@@ -1,13 +1,13 @@
 import React from 'react';
 import { ChevronRight, FolderOpen, Play, RefreshCw } from 'lucide-react';
-import { inferNodeCountryCode } from '../../shared/countries';
+import { inferNodeCountryCode, isValidIsoCountryCode } from '../../shared/countries';
 import { AppStateSnapshot } from '../../shared/types';
 import { AntigravityBrandIcon } from '../BrandIcons';
 import { CountryFlag } from '../CountryFlag';
 import { PrivateKernelStatus } from '../PrivateKernelStatus';
 import { FeedbackMessage } from './dashboardTypes';
 import { ClashPrerequisiteNotices, CliStatusBadge, FeedbackBanner, StatusHeroCard } from './LauncherShared';
-import { buildAntigravityHeroModel } from './launcherStatusModel';
+import { buildAntigravityHeroModel, describeAntigravityGoogleIssue } from './launcherStatusModel';
 import { NodeQualityRow } from './NodeQualityRow';
 
 export interface AntigravityLauncherPaneProps {
@@ -42,9 +42,9 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
   const agCliInfo = cliState.antigravityCli;
   const kernel = privateChannels.antigravity;
   const probe = ag.nodeProbe;
-  const hasGoogleIssue = Boolean(probe && (probe.regionMismatchDetail || probe.googleAiSupported === false));
+  const googleIssue = describeAntigravityGoogleIssue(probe, { runningProxied: ag.running && ag.proxiedSession });
   const installed = Boolean(ag.detectedExePath || ag.running);
-  const nodeFlagCode = probe?.countryCode || (config.antigravityClashNode ? inferNodeCountryCode(config.antigravityClashNode) : null);
+  const nodeFlagCode = (isValidIsoCountryCode(probe?.countryCode) ? probe!.countryCode : null) || (config.antigravityClashNode ? inferNodeCountryCode(config.antigravityClashNode) : null);
   const heroModel = buildAntigravityHeroModel(state, { isSwitchingNode: isSwitchingAgNode });
   const showLineRefreshing = isManualProbing || (!probe && ag.isProbingNode);
 
@@ -170,7 +170,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
       );
       break;
     case 'no-desktop':
-      heroAction = hasGoogleIssue ? (
+      heroAction = googleIssue ? (
         <div className="mac-action-pair">
           <button type="button" className="mac-btn mac-btn-secondary" onClick={onOpenPathSettings}>
             <FolderOpen size={13} />
@@ -206,7 +206,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
     config.antigravityCliEnabled && (!config.antigravityClashNode || kernel.phase === 'error' || Boolean(kernel.verificationError))
   );
   const cliLineFailed = Boolean(config.antigravityCliEnabled && !cliChannelBlocked && ag.nodeProbeError);
-  const cliRegionWarn = Boolean(config.antigravityCliEnabled && !cliChannelBlocked && !cliLineFailed && hasGoogleIssue);
+  const cliRegionIssue = config.antigravityCliEnabled && !cliChannelBlocked && !cliLineFailed ? googleIssue : null;
 
   const cliSubText = config.antigravityCliEnabled && agCliInfo.shadowedByPath
     ? '被系统其他路径遮挡，请以管理员身份运行 AI 专线以自动修复'
@@ -214,8 +214,12 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
     ? '专属通道未就绪前，终端 agy 启动将被拦截'
     : cliLineFailed
     ? '当前线路连接失败，终端 agy 暂无法正常访问'
-    : cliRegionWarn
+    : cliRegionIssue?.severity === 'restricted'
     ? '共用此固定线路（当前出口存在 Google 地区受限风险）'
+    : cliRegionIssue?.severity === 'unconfirmed'
+    ? '共用此固定线路（暂未确认出口与 Google 地区，建议重测）'
+    : cliRegionIssue
+    ? '共用此固定线路（出口与 Google 识别地区有差异，如遇异常可换线）'
     : config.antigravityCliEnabled
     ? '新开终端输入 agy 共用此固定线路'
     : '开启后让终端 agy 命令共用此固定线路';
@@ -296,8 +300,10 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                     <span className="mac-pill-tag is-err">当前不可用</span>
                   ) : cliLineFailed ? (
                     <span className="mac-pill-tag is-err">线路异常</span>
-                  ) : cliRegionWarn ? (
-                    <span className="mac-pill-tag is-warn">地区受限</span>
+                  ) : cliRegionIssue ? (
+                    <span className="mac-pill-tag is-warn">
+                      {cliRegionIssue.severity === 'restricted' ? '地区受限' : cliRegionIssue.severity === 'unconfirmed' ? '地区未确认' : '地区有差异'}
+                    </span>
                   ) : ag.cliSessionCount === 0 && kernel.phase === 'ready' ? (
                     <span className="mac-pill-tag is-ok">可直接使用</span>
                   ) : null
@@ -314,7 +320,7 @@ export const AntigravityLauncherPane: React.FC<AntigravityLauncherPaneProps> = (
                   </button>
                 )}
               </div>
-              <div className={`mac-row-sub ${cliChannelBlocked || cliLineFailed ? 'is-err-text' : cliRegionWarn ? 'is-warn-text' : ''}`}>
+              <div className={`mac-row-sub ${cliChannelBlocked || cliLineFailed ? 'is-err-text' : cliRegionIssue ? 'is-warn-text' : ''}`}>
                 {cliSubText}
               </div>
               {config.antigravityCliEnabled && cliState.pathSyncError && (

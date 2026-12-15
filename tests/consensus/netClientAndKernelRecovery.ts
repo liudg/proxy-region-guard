@@ -69,9 +69,42 @@ export async function verifyLocalNetClientAndKernelRecovery(coreDir: string): Pr
 
   const localTlsCertPath = process.env.GUARD_TEST_TLS_CERT, localTlsKeyPath = process.env.GUARD_TEST_TLS_KEY;
   assert.ok(localTlsCertPath && localTlsKeyPath && fs.existsSync(localTlsCertPath) && fs.existsSync(localTlsKeyPath));
+  let onlineGeoApiHits = 0;
+  let onlineGeoBehavior: 'normal' | 'mismatch-until-ipapi' | 'all-mismatch' | 'delayed-il' = 'normal';
+  const localGeoBook: Record<string, string> = {
+    '1.0.16.1': 'JP', '79.176.52.68': 'JP', '8.8.8.8': 'US', '8.8.4.4': 'US', '9.9.9.9': 'CH',
+    '2001:4860:4860::8888': 'US',
+  };
   const localTlsOrigin = https.createServer({ key: fs.readFileSync(localTlsKeyPath, 'utf8'), cert: fs.readFileSync(localTlsCertPath, 'utf8') }, (req, res) => {
+    const host = String(req.headers.host || '').split(':')[0].toLowerCase(), reqPath = req.url || '/';
+    if (host === 'ipwho.is' || host === 'ipinfo.io' || host === 'api.country.is' || host === 'ipapi.co') {
+      onlineGeoApiHits++;
+      const rawIp = decodeURIComponent(reqPath.split('?')[0].replace(/^\/|\/json\/?$/g, ''));
+      if (onlineGeoBehavior === 'delayed-il') {
+        const timer = setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(host === 'ipwho.is' || host === 'ipapi.co' ? { success: true, ip: rawIp, country_code: 'IL' } : { ip: rawIp, country: 'IL' }));
+        }, 250);
+        req.once('close', () => clearTimeout(timer));
+        return;
+      }
+      if (onlineGeoBehavior === 'mismatch-until-ipapi') {
+        if (host === 'ipwho.is') return void (res.writeHead(200, { 'Content-Type': 'application/json' }), res.end(JSON.stringify({ success: true, ip: '1.1.1.1', country_code: 'IL' })));
+        if (host === 'ipinfo.io') return void (res.writeHead(200, { 'Content-Type': 'application/json' }), res.end(JSON.stringify({ ip: '2.2.2.2', country: 'RU' })));
+        if (host === 'api.country.is') return void (res.writeHead(500, { 'Content-Type': 'text/plain' }), res.end('error'));
+      } else if (onlineGeoBehavior === 'all-mismatch') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return void res.end(JSON.stringify(host === 'ipwho.is' || host === 'ipapi.co' ? { success: true, ip: '1.1.1.1', country_code: 'IL' } : { ip: '1.1.1.1', country: 'IL' }));
+      }
+      const cc = localGeoBook[rawIp];
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      if (!cc) return void res.end(JSON.stringify({ success: false, bogon: true, error: true }));
+      const respIp = rawIp === '2001:4860:4860::8888' ? '2001:4860:4860:0000:0000:0000:0000:8888' : rawIp;
+      return void res.end(JSON.stringify(host === 'ipwho.is' || host === 'ipapi.co' ? { success: true, ip: respIp, country_code: cc } : { ip: respIp, country: cc }));
+    }
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end((req.url || '/').startsWith('/cdn-cgi/trace') ? `fl=29f1\nip=1.0.16.1\nts=${Math.floor(Date.now() / 1000)}\nloc=JP\n` : '1.0.16.1\n');
+    res.end(reqPath.startsWith('/cdn-cgi/trace') ? `fl=29f1\nip=1.0.16.1\nts=${Math.floor(Date.now() / 1000)}\nloc=JP\n` : '1.0.16.1\n');
   });
   const [relayPort, forwardPort, localTlsOriginPort] = await Promise.all([listen(relayServer), listen(forwardRelay), listen(localTlsOrigin)]);
 
@@ -109,22 +142,73 @@ export async function verifyLocalNetClientAndKernelRecovery(coreDir: string): Pr
 
   const localService = trackService(new PrivateProxyService(path.join(localRoot, 'kernels'), coreDir));
   const localGeo = new GeoIpService();
-  await localGeo.init(process.cwd());
+  const localExitProxyUrl = `http://127.0.0.1:${localExitProxyPort}`;
 
-  assert.equal(localGeo.lookupOfflineStrict('8.8.8.8').countryCode, 'US');
-  assert.equal(localGeo.isReaderLoaded(), true);
-  localGeo.releaseCachedReader();
-  assert.equal(localGeo.isReaderLoaded(), false);
-  assert.equal(localGeo.lookupOfflineStrict('8.8.8.8').countryCode, 'US');
-  assert.equal(localGeo.isReaderLoaded(), false, '命中缓存时不得重新加载 mmdb 读取器');
+  // 验证在线归属查询 + 并发去重 + IP 缓存命中零额外请求 + 广播 IP 实时识别
+  onlineGeoApiHits = 0;
+  const [firstUs, dedupUs] = await Promise.all([
+    localGeo.resolveCountryStrict('8.8.8.8', { proxyUrl: localExitProxyUrl }),
+    localGeo.resolveCountryStrict('8.8.8.8', { proxyUrl: localExitProxyUrl }),
+  ]);
+  assert.equal(firstUs.countryCode, 'US');
+  assert.equal(dedupUs.countryCode, 'US');
+  const hitsAfterFirst = onlineGeoApiHits;
+  assert.ok(hitsAfterFirst >= 1);
+  assert.equal((await localGeo.resolveCountryStrict('8.8.8.8', { proxyUrl: localExitProxyUrl })).countryCode, 'US');
+  assert.equal(onlineGeoApiHits, hitsAfterFirst, '命中 IP 缓存时不得重复请求在线 GeoIP 接口');
+  assert.equal((await localGeo.resolveCountryStrict('79.176.52.68', { proxyUrl: localExitProxyUrl, knownLoc: 'JP' })).countryCode, 'JP');
+  assert.equal(onlineGeoApiHits, hitsAfterFirst, '已有实时 trace loc 时不得额外请求在线 GeoIP 接口');
 
-  const locXxKnownGeo = interpretClaudeTracePayload('fl=29f1\nip=8.8.4.4\nloc=XX\nts=1700000000\n', (ip) => localGeo.lookupOfflineStrict(ip), Date.now(), 35);
+  // 校验在线 GeoIP 响应 IP 必须与查询目标一致：拒绝错配响应、不污染缓存并顺延到后续接口
+  onlineGeoBehavior = 'mismatch-until-ipapi';
+  assert.equal((await localGeo.resolveCountryStrict('9.9.9.9', { proxyUrl: localExitProxyUrl })).countryCode, 'CH');
+  assert.equal(localGeo.lookup('9.9.9.9').countryCode, 'CH');
+  onlineGeoBehavior = 'all-mismatch';
+  await assert.rejects(localGeo.resolveCountryStrict('9.9.9.10', { proxyUrl: localExitProxyUrl }), /响应 IP 与查询目标不一致/);
+  assert.equal(localGeo.lookup('9.9.9.10').countryCode, 'UNKNOWN', '响应 IP 不一致时不得写入缓存');
+  onlineGeoBehavior = 'normal';
+  assert.equal((await localGeo.resolveCountryStrict('2001:4860:4860:0000:0000:0000:0000:8888', { proxyUrl: localExitProxyUrl })).countryCode, 'US');
+
+  // 延迟返回的在线 GeoIP (IL) 不得覆盖期间已写入的实时归属 (JP)
+  onlineGeoBehavior = 'delayed-il';
+  const delayedOnlinePromise = localGeo.resolveCountryStrict('1.0.16.9', { proxyUrl: localExitProxyUrl });
+  await delay(60);
+  localGeo.remember('1.0.16.9', 'JP', 'realtime');
+  const delayedOnlineRes = await delayedOnlinePromise;
+  assert.equal(delayedOnlineRes.countryCode, 'JP');
+  assert.equal(localGeo.lookup('1.0.16.9').countryCode, 'JP', '延迟返回的在线 GeoIP 不得覆盖实时归属缓存');
+  onlineGeoBehavior = 'normal';
+
+  // 校验 loc=XX 触发短路时走真实归属查询链路且不发起任何在线 GeoIP 请求
+  const hitsBeforeShort = onlineGeoApiHits;
+  const locXxShort = await interpretClaudeTracePayload(
+    'fl=29f1\nip=1.0.16.2\nloc=XX\nts=1700000000\n',
+    (ip, knownLoc) => localGeo.resolveCountryStrict(ip, { proxyUrl: localExitProxyUrl, knownLoc }),
+    Date.now(),
+    20,
+    { shouldShortCircuit: (p) => p.claudeTraceIp === '1.0.16.2' }
+  );
+  assert.equal(locXxShort.kind, 'trace-error');
+  assert.equal(locXxShort.claudeTraceIp, '1.0.16.2');
+  assert.equal(onlineGeoApiHits, hitsBeforeShort);
+
+  const locXxKnownGeo = await interpretClaudeTracePayload(
+    'fl=29f1\nip=8.8.4.4\nloc=XX\nts=1700000000\n',
+    (ip, knownLoc) => localGeo.resolveCountryStrict(ip, { proxyUrl: localExitProxyUrl, knownLoc }),
+    Date.now(),
+    35
+  );
   assert.equal(locXxKnownGeo.kind, 'trace-error');
   assert.equal(locXxKnownGeo.claudeTraceIp, '8.8.4.4');
   assert.equal(locXxKnownGeo.claudeTraceCountryCode, 'US');
   assert.match(locXxKnownGeo.claudeTraceError, /未解析到有效国家\/地区代码/);
 
-  const locXxUnknownGeo = interpretClaudeTracePayload('fl=29f1\nip=203.0.113.10\nloc=XX\nts=1700000000\n', (ip) => localGeo.lookupOfflineStrict(ip), Date.now(), 35);
+  const locXxUnknownGeo = await interpretClaudeTracePayload(
+    'fl=29f1\nip=203.0.113.10\nloc=XX\nts=1700000000\n',
+    (ip, knownLoc) => localGeo.resolveCountryStrict(ip, { proxyUrl: localExitProxyUrl, knownLoc }),
+    Date.now(),
+    35
+  );
   assert.equal(locXxUnknownGeo.kind, 'trace-error');
   assert.equal(locXxUnknownGeo.claudeTraceIp, '203.0.113.10');
   assert.equal(locXxUnknownGeo.claudeTraceCountryCode, undefined);
@@ -438,7 +522,7 @@ export async function verifyLocalNetClientAndKernelRecovery(coreDir: string): Pr
       await closeServer(agUpstreamRelay);
     }
 
-    console.log('通过：离线 GeoIP 缓存零重读、本地代理瞬断重试与取消、全重合零源阻断、端口归属 Fail-Closed 恢复与停机零新请求');
+    console.log('通过：实时归属与在线 IP 缓存去重、本地代理瞬断重试与取消、全重合零源阻断、端口归属 Fail-Closed 恢复与停机零新请求');
   } finally {
     localEngine.stop();
     await localService.shutdown();

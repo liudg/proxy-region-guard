@@ -27,8 +27,8 @@ export function getTargetServiceVerificationError(probe: ProbeResult | null, tar
   if (targetApp === 'antigravity' && probe.googleAiSupported === false) return 'NotebookLM 判定当前节点地区不受支持';
   const country = probe.countryCode.toUpperCase();
   if (targetApp === 'claude') {
-    if (!isValidIsoCountryCode(probe.claudeTraceCountryCode)) return 'Claude 出口 IP 的离线国家校验未完成';
-    if (probe.claudeTraceCountryCode.toUpperCase() !== country) return 'Claude 出口 IP 的离线归属与节点出口国家不一致';
+    if (!isValidIsoCountryCode(probe.claudeTraceCountryCode)) return 'Claude 出口 IP 的地区校验未完成';
+    if (probe.claudeTraceCountryCode.toUpperCase() !== country) return 'Claude 出口 IP 的归属地区与节点出口国家不一致';
   }
   return serviceCountry.toUpperCase() !== country ? '目标服务识别地区与出口国家不一致' : null;
 }

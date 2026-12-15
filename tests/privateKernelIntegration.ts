@@ -24,18 +24,21 @@ async function verifyProbeSources(port: number): Promise<void> {
   const ip = (await requestTextViaProxy(aws, proxyUrl, 8000)).trim();
   assert.ok(net.isIP(ip));
   assert.equal(geo.lookup(ip).countryCode, 'UNKNOWN');
+  const liveGeo = await geo.resolveCountryStrict(ip, { proxyUrl });
+  assert.ok(isValidIsoCountryCode(liveGeo.countryCode), '真实在线 GeoIP 接口必须返回有效国家代码');
+  console.log(`通过：真实在线 GeoIP 接口返回有效归属 (${ip} -> ${liveGeo.countryCode})`);
   const traced = await probeOnceViaChannel({
     proxyUrl,
     viaChannel: `测试通道 (${proxyUrl})`,
     timeoutMs: 6000,
     defaultErrMsg: '探测失败',
     customProbeUrl: aws,
+    allowOnlineGeoLookup: true,
     geoIp: geo,
   });
-  assert.ok(isValidIsoCountryCode(traced.result?.edgeLoc), traced.errMsg || '未获得回显服务的地区');
-  console.log('通过：纯 IP 来源缺少离线地区记录时，后续来源返回有效地区');
+  assert.ok(isValidIsoCountryCode(traced.result?.countryCode), traced.errMsg || '未获得出口地区');
+  console.log('通过：纯 IP 来源通过在线归属或后续回显服务返回有效地区');
 
-  await geo.init(process.cwd());
   const kernelDir = path.join(directory, 'kernels', 'antigravity');
   const lease = JSON.parse(fs.readFileSync(path.join(kernelDir, 'runtime.json'), 'utf8'));
   const kernelConfig = readYaml(path.join(kernelDir, lease.revision, 'config.yaml'));
@@ -51,6 +54,7 @@ async function verifyProbeSources(port: number): Promise<void> {
     timeoutMs: 6000,
     defaultErrMsg: '探测失败',
     includeCustom: false,
+    allowOnlineGeoLookup: true,
     geoIp: geo,
   });
   assert.ok(isValidIsoCountryCode(last.result?.countryCode), last.errMsg || '最后一个探测来源未返回地区');
