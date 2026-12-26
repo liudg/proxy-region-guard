@@ -1,8 +1,13 @@
 export {
   allocateFreeLoopbackPort,
+  checkKernelPidAlive,
+  inspectKernelProcessIdentity,
   isDualLoopbackPortBindable,
   isLoopbackUdpPortBindable,
+  isNamedPipeAbsent,
+  isUnreadableLeaseProvenStale,
   type KernelLease,
+  type KernelProcessInspection,
   PortOwnershipError,
   PortOwnershipLookupError,
   type SavedChannel,

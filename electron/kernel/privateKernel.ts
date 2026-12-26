@@ -8,12 +8,12 @@ import * as yaml from 'js-yaml';
 import { PrivateChannelId, PrivateChannelState } from '../../src/shared/types';
 import { BridgeUpstreamTarget, Ipv4ProxyBridge } from '../bridge';
 import { extractSnapshotTransportHosts, isLocalPortListening, MihomoEndpoint, mihomoRequest, NodeSnapshot, readYaml, SubscriptionCatalog } from '../clash';
-import { canonicalizeWinFsPathLower } from '../system';
+import { canonicalizeWinFsPathLower, queryWin32ProcessDetailsBatch } from '../system';
 import {
-  allocateFreeLoopbackPort, atomicWriteJsonSync, buildMihomoKernelConfig, errorText, getEffectiveMihomoPort,
-  getLocalPortOwnerPids, isDualLoopbackPortBindable, isKernelPidAlive, KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES,
-  PortOwnershipError, PortOwnershipLookupError, prepareKernelRevision, probeChannelForwarding, resolveKernelIpv4ViaDoh,
-  SavedChannel, validateSavedChannel, verifyCore, verifyKernelProcessIdentity,
+  allocateFreeLoopbackPort, atomicWriteJsonSync, buildMihomoKernelConfig, checkKernelPidAlive, errorText, getEffectiveMihomoPort,
+  getLocalPortOwnerPids, inspectKernelProcessIdentity, isDualLoopbackPortBindable, isKernelPidAlive, isUnreadableLeaseProvenStale,
+  KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES, PortOwnershipError, PortOwnershipLookupError, prepareKernelRevision,
+  probeChannelForwarding, resolveKernelIpv4ViaDoh, SavedChannel, validateSavedChannel, verifyCore, verifyKernelProcessIdentity,
 } from './kernelConfig';
 
 const REQUIRED_NON_CLAUDE_REJECTS = NON_CLAUDE_CHANNEL_REJECT_RULES.map((r) => r.split(',')[1].trim().toLowerCase());
@@ -327,30 +327,64 @@ export class PrivateKernel extends EventEmitter {
     this.publish();
   }
 
+  private async classifyPersistedLease(
+    lease: KernelLease,
+    mihomoPort: number | null
+  ): Promise<{ kind: 'stale' } | { kind: 'other-kernel' } | { kind: 'match'; createdMs: number }> {
+    if (checkKernelPidAlive(lease.pid) === 'dead') return { kind: 'stale' };
+    const inspected = await inspectKernelProcessIdentity(this.directory, lease.executable || this.executable, lease);
+    switch (inspected.status) {
+      case 'exited':
+      case 'foreign-process':
+        return { kind: 'stale' };
+      case 'unreadable':
+        if (await isUnreadableLeaseProvenStale(lease, mihomoPort)) return { kind: 'stale' };
+        throw new Error(inspected.reason);
+      case 'query-failed':
+        throw new Error(inspected.reason);
+      case 'other-kernel-instance':
+        return { kind: 'other-kernel' };
+      case 'match':
+        return { kind: 'match', createdMs: inspected.createdMs };
+    }
+  }
+
   private async findExistingLease(): Promise<KernelLease | null> {
     const leasePath = path.join(this.directory, 'runtime.json');
+    const mihomoPort = getEffectiveMihomoPort(this.saved);
     if (fs.existsSync(leasePath)) {
       const lease = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as KernelLease;
       if (!Number.isInteger(lease.pid) || lease.pid <= 0) throw new Error('私有内核进程记录无效');
-      if (isKernelPidAlive(lease.pid)) {
+      const verdict = await this.classifyPersistedLease(lease, mihomoPort);
+      if (verdict.kind === 'stale') {
+        fs.rmSync(leasePath, { force: true });
+      } else if (verdict.kind === 'other-kernel') {
+        const versionDiff = !this.saved || lease.revision !== this.saved.revision || canonicalizeWinFsPathLower(lease.executable) !== canonicalizeWinFsPathLower(this.executable);
+        throw new Error(versionDiff ? '已有私有内核与保存的配置版本不一致' : '私有内核进程身份不匹配');
+      } else {
         if (!this.saved || lease.revision !== this.saved.revision || canonicalizeWinFsPathLower(lease.executable) !== canonicalizeWinFsPathLower(this.executable)) {
           throw new Error('已有私有内核与保存的配置版本不一致');
         }
-        await verifyKernelProcessIdentity(this.directory, this.executable, lease);
+        if (!lease.createdMs && verdict.createdMs > 0) {
+          lease.createdMs = verdict.createdMs;
+          atomicWriteJsonSync(leasePath, lease);
+        }
         return lease;
       }
     }
-    const mihomoPort = getEffectiveMihomoPort(this.saved);
     if (!this.saved || !mihomoPort || !(await isLocalPortListening(mihomoPort))) return null;
     const pids = await getLocalPortOwnerPids(mihomoPort);
     if (pids.length !== 1) throw new Error('无法确定专属端口的唯一监听进程');
-    await verifyKernelProcessIdentity(this.directory, this.executable, { pid: pids[0], revision: this.saved.revision });
+    const createdMs = await verifyKernelProcessIdentity(this.directory, this.executable, { pid: pids[0], revision: this.saved.revision });
     const cfg = readYaml(path.join(this.directory, this.saved.revision, 'config.yaml'));
     const pipePath = cfg['external-controller-pipe'], secret = cfg.secret;
     if (cfg['mixed-port'] !== mihomoPort || typeof pipePath !== 'string' || !pipePath.startsWith(`\\\\.\\pipe\\proxy-region-guard-${this.channel}-`) || typeof secret !== 'string' || !secret) {
       throw new Error('私有内核控制接口配置无效');
     }
-    const lease: KernelLease = { pid: pids[0], executable: this.executable, revision: this.saved.revision, endpoint: { pipePath, secret } };
+    const lease: KernelLease = {
+      pid: pids[0], executable: this.executable, revision: this.saved.revision, endpoint: { pipePath, secret },
+      ...(createdMs > 0 ? { createdMs } : {}),
+    };
     atomicWriteJsonSync(leasePath, lease);
     return lease;
   }
@@ -373,13 +407,16 @@ export class PrivateKernel extends EventEmitter {
     if (fs.existsSync(leasePath)) {
       const lease = JSON.parse(fs.readFileSync(leasePath, 'utf8')) as KernelLease;
       if (Number.isInteger(lease.pid) && lease.pid > 0 && lease.revision === pending.revision) {
-        if (isKernelPidAlive(lease.pid)) {
+        const pendingPort = getEffectiveMihomoPort(pending);
+        const verdict = await this.classifyPersistedLease(lease, pendingPort);
+        if (verdict.kind === 'other-kernel') {
+          throw new Error('私有内核进程身份不匹配');
+        }
+        if (verdict.kind === 'match') {
           if (canonicalizeWinFsPathLower(lease.executable) !== canonicalizeWinFsPathLower(this.executable)) {
             throw new Error('未提交切换内核的可执行路径与当前卫士内核不一致');
           }
-          await verifyKernelProcessIdentity(this.directory, this.executable, lease);
           await killPidAndWaitExit(lease.pid, 4000, `清理未提交切换内核 (PID=${lease.pid}) 退出超时`);
-          const pendingPort = getEffectiveMihomoPort(pending);
           if (pendingPort) {
             const relDeadline = Date.now() + 1500;
             while (Date.now() < relDeadline && (await isLocalPortListening(pendingPort))) await delay(60);
@@ -789,6 +826,14 @@ export class PrivateKernel extends EventEmitter {
         if (tail && lastError instanceof Error && !lastError.message.includes('内核日志')) lastError.message = `${lastError.message}（内核日志：${tail}）`;
         throw lastError;
       }
+      try {
+        const { records, queryFailed } = await queryWin32ProcessDetailsBatch([child.pid!]);
+        const createdMs = !queryFailed ? (records.get(child.pid!)?.creationTimeMs ?? 0) : 0;
+        if (createdMs > 0 && !this.stopped && !startupSig.aborted && this.child === child && this.lease?.pid === child.pid && child.exitCode === null) {
+          this.lease = { ...this.lease, createdMs };
+          atomicWriteJsonSync(path.join(this.directory, 'runtime.json'), this.lease);
+        }
+      } catch { /* non-fatal: lease remains backwards-compatible without createdMs */ }
       await this.ensureIpv4BridgeStarted(saved);
       listenerVerified = true;
       if (!skipForwardingProbe) await this.verifyForwarding(startupSig);

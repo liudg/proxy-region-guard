@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -10,7 +10,7 @@ import type { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClashMonitor, extractSnapshotTransportHosts, isLocalPortListening, MihomoEndpoint, mihomoRequest } from '../../electron/clash';
 import { evaluateClaudeNodeProbeSafety, ProbeEngine, resolveAlertActualMismatchFields } from '../../electron/guard';
-import { PrivateProxyService, verifyCore } from '../../electron/kernel';
+import { type KernelLease, PrivateProxyService, verifyCore } from '../../electron/kernel';
 import { isLocalProxyRefusedCause, requestTextViaProxy } from '../../electron/net';
 import { BUILTIN_TRACE_ENDPOINTS, interpretClaudeTracePayload, selectProbeEndpointsForTransportHosts } from '../../electron/probe';
 import { ConfigStore, GeoIpService } from '../../electron/system';
@@ -520,6 +520,161 @@ export async function verifyLocalNetClientAndKernelRecovery(coreDir: string): Pr
       localStore.update({ antigravityClashNode: null, antigravityClashProfileUid: null, antigravityClashProfileName: null });
       for (const s of agHeldSockets) s.destroy();
       await closeServer(agUpstreamRelay);
+    }
+
+    // 6. 重启后旧 runtime.json PID 复用碰撞自愈与 Fail-Closed 边界校验
+    const staleRoot = path.join(localRoot, 'stale-lease-tests');
+    const staleNodeExe = process.env.GUARD_TEST_NODE;
+    assert.ok(staleNodeExe, '缺少 GUARD_TEST_NODE 环境变量');
+    const isPidRunning = (pid: number): boolean => {
+      try { process.kill(pid, 0); return true; }
+      catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM'; }
+    };
+    const unrelatedChild = spawn(staleNodeExe, ['-e', 'setInterval(() => {}, 10000)'], { windowsHide: true, stdio: 'ignore' });
+    const waitUnrelatedReady = new Promise<void>((res, rej) => {
+      unrelatedChild.once('spawn', res);
+      unrelatedChild.once('error', rej);
+    });
+    await waitUnrelatedReady;
+    const unrelatedPid = unrelatedChild.pid!;
+    assert.ok(unrelatedPid > 4 && isPidRunning(unrelatedPid));
+    const coreExePath = verifyCore(coreDir);
+    const staleSnap = localCatalog.capture('local-prof', '直连测试节点');
+    try {
+      // 6a. 无 createdMs 与 createdMs 不匹配的过期 runtime.json（指向真实存活无关进程 PID）-> restore() 自动清理并拉起新内核
+      const staleDirA = path.join(staleRoot, 'case-a');
+      const stalePortA = await freePort();
+      const staleSvcA1 = trackService(new PrivateProxyService(staleDirA, coreDir));
+      await staleSvcA1.channels.claude.select(staleSnap, stalePortA);
+      assert.equal(staleSvcA1.channels.claude.getState().phase, 'ready');
+      const origLeaseA = JSON.parse(fs.readFileSync(path.join(staleDirA, 'claude', 'runtime.json'), 'utf8')) as KernelLease;
+      assert.ok(origLeaseA.createdMs && origLeaseA.createdMs > 0, '新启动内核的 runtime.json 应记录有效 createdMs');
+      await staleSvcA1.shutdown();
+      untrackService(staleSvcA1);
+
+      for (const variant of ['no-created', 'mismatch-created'] as const) {
+        const plantedLease: KernelLease = {
+          ...origLeaseA,
+          pid: unrelatedPid,
+          ...(variant === 'no-created' ? { createdMs: undefined } : { createdMs: Date.now() - 3600_000 }),
+        };
+        if (variant === 'no-created') delete plantedLease.createdMs;
+        fs.writeFileSync(path.join(staleDirA, 'claude', 'runtime.json'), JSON.stringify(plantedLease), 'utf8');
+
+        const staleSvcA2 = trackService(new PrivateProxyService(staleDirA, coreDir));
+        try {
+          await staleSvcA2.restore();
+          assert.equal(staleSvcA2.channels.claude.getState().phase, 'ready', staleSvcA2.channels.claude.getState().error || `${variant} restore 失败`);
+          assert.equal(isPidRunning(unrelatedPid), true, '不得误杀复用了旧 PID 的无关进程');
+          assert.notEqual(staleSvcA2.channels.claude.getState().pid, unrelatedPid);
+          const refreshedLease = JSON.parse(fs.readFileSync(path.join(staleDirA, 'claude', 'runtime.json'), 'utf8')) as KernelLease;
+          assert.ok(refreshedLease.createdMs && refreshedLease.createdMs > 0);
+          assert.equal(await requestTextViaProxy(`http://127.0.0.1:${originPort}/`, `http://127.0.0.1:${stalePortA}`, 5000, undefined, 0, true), 'ok-body');
+        } finally {
+          await staleSvcA2.shutdown();
+          untrackService(staleSvcA2);
+        }
+      }
+
+      // 6b. 过期 runtime.json 碰撞下 select() 不死锁且不误杀无关进程（select -> stopProcess -> findExistingLease）
+      const stalePortB = await freePort();
+      const staleSvcB = trackService(new PrivateProxyService(staleDirA, coreDir));
+      try {
+        fs.writeFileSync(path.join(staleDirA, 'claude', 'runtime.json'), JSON.stringify({ ...origLeaseA, pid: unrelatedPid }), 'utf8');
+        await staleSvcB.channels.claude.select(staleSnap, stalePortB);
+        assert.equal(staleSvcB.channels.claude.getState().phase, 'ready');
+        assert.equal(staleSvcB.channels.claude.getState().port, stalePortB);
+        assert.equal(isPidRunning(unrelatedPid), true);
+        await staleSvcB.channels.claude.restart();
+        assert.equal(staleSvcB.channels.claude.getState().phase, 'ready');
+        assert.equal(isPidRunning(unrelatedPid), true);
+      } finally {
+        await staleSvcB.shutdown();
+        untrackService(staleSvcB);
+      }
+
+      // 6c. reconcilePendingTransition() 遇到过期 PID 复用的 runtime.json + pending.json -> 安全清理且不误杀无关进程
+      const staleDirC = path.join(staleRoot, 'case-c');
+      const stalePortC = await freePort();
+      const staleSvcC1 = trackService(new PrivateProxyService(staleDirC, coreDir));
+      await staleSvcC1.channels.claude.select(staleSnap, stalePortC);
+      const committedRawC = fs.readFileSync(path.join(staleDirC, 'claude', 'current.json'), 'utf8');
+      const committedRevC = (JSON.parse(committedRawC) as { revision: string }).revision;
+      const committedDirC = path.join(staleDirC, 'claude', committedRevC);
+      const committedBackupDirC = path.join(staleRoot, 'case-c-committed-backup');
+      fs.cpSync(committedDirC, committedBackupDirC, { recursive: true });
+      await staleSvcC1.channels.claude.select(staleSnap, stalePortC);
+      const pendingRawC = fs.readFileSync(path.join(staleDirC, 'claude', 'current.json'), 'utf8');
+      const pendingLeaseC = JSON.parse(fs.readFileSync(path.join(staleDirC, 'claude', 'runtime.json'), 'utf8')) as KernelLease;
+      await staleSvcC1.shutdown();
+      untrackService(staleSvcC1);
+      if (!fs.existsSync(committedDirC)) fs.cpSync(committedBackupDirC, committedDirC, { recursive: true });
+      fs.writeFileSync(path.join(staleDirC, 'claude', 'current.json'), committedRawC, 'utf8');
+      fs.writeFileSync(path.join(staleDirC, 'claude', 'pending.json'), pendingRawC, 'utf8');
+      fs.writeFileSync(path.join(staleDirC, 'claude', 'runtime.json'), JSON.stringify({ ...pendingLeaseC, pid: unrelatedPid }), 'utf8');
+
+      const staleSvcC2 = trackService(new PrivateProxyService(staleDirC, coreDir));
+      try {
+        await staleSvcC2.restore();
+        assert.equal(staleSvcC2.channels.claude.getState().phase, 'ready');
+        assert.equal(fs.existsSync(path.join(staleDirC, 'claude', 'pending.json')), false);
+        assert.equal(isPidRunning(unrelatedPid), true);
+        const adoptedLeaseC = JSON.parse(fs.readFileSync(path.join(staleDirC, 'claude', 'runtime.json'), 'utf8')) as KernelLease;
+        assert.equal(adoptedLeaseC.revision, committedRevC);
+      } finally { await staleSvcC2.shutdown(); untrackService(staleSvcC2); }
+
+      // 6d. 真实冲突的另一版本 guard-mihomo.exe 仍严格 Fail-Closed 报错且不误杀
+      const staleDirD = path.join(staleRoot, 'case-d');
+      const stalePortD = await freePort();
+      const staleSvcD1 = trackService(new PrivateProxyService(staleDirD, coreDir));
+      await staleSvcD1.channels.claude.select(staleSnap, stalePortD);
+      const revARawD = fs.readFileSync(path.join(staleDirD, 'claude', 'current.json'), 'utf8');
+      await staleSvcD1.channels.claude.select(staleSnap, stalePortD);
+      const revBPidD = staleSvcD1.channels.claude.getState().pid!;
+      assert.ok(revBPidD > 4 && isPidRunning(revBPidD));
+      staleSvcD1.stopMonitoring();
+      untrackService(staleSvcD1);
+      fs.writeFileSync(path.join(staleDirD, 'claude', 'current.json'), revARawD, 'utf8');
+
+      const staleSvcD2 = trackService(new PrivateProxyService(staleDirD, coreDir));
+      try {
+        await staleSvcD2.restore();
+        assert.equal(staleSvcD2.channels.claude.getState().phase, 'error');
+        assert.match(staleSvcD2.channels.claude.getState().error || '', /版本不一致|身份不匹配/);
+        assert.equal(isPidRunning(revBPidD), true, '不得误杀真实运行的另一版本 guard-mihomo.exe');
+      } finally {
+        staleSvcD2.stopMonitoring();
+        untrackService(staleSvcD2);
+        killAndWaitKernelRundownSync(revBPidD, 4000);
+        assert.equal(coreExePath.toLowerCase().endsWith('guard-mihomo.exe'), true);
+      }
+
+      // 6e. 清理过期 runtime.json 后目标端口仍被占用时，仍严格 Fail-Closed 报错
+      const staleDirE = path.join(staleRoot, 'case-e');
+      const stalePortE = await freePort();
+      const staleSvcE1 = trackService(new PrivateProxyService(staleDirE, coreDir));
+      await staleSvcE1.channels.claude.select(staleSnap, stalePortE);
+      const origLeaseE = JSON.parse(fs.readFileSync(path.join(staleDirE, 'claude', 'runtime.json'), 'utf8')) as KernelLease;
+      await staleSvcE1.shutdown();
+      untrackService(staleSvcE1);
+      fs.writeFileSync(path.join(staleDirE, 'claude', 'runtime.json'), JSON.stringify({ ...origLeaseE, pid: unrelatedPid }), 'utf8');
+
+      const portBlocker = net.createServer((s) => s.destroy());
+      portBlocker.listen(stalePortE, '127.0.0.1');
+      await once(portBlocker, 'listening');
+      const staleSvcE2 = trackService(new PrivateProxyService(staleDirE, coreDir));
+      try {
+        await staleSvcE2.restore();
+        assert.equal(staleSvcE2.channels.claude.getState().phase, 'error');
+        assert.equal(fs.existsSync(path.join(staleDirE, 'claude', 'runtime.json')), false, '过期 runtime.json 应已被清理');
+        assert.equal(isPidRunning(unrelatedPid), true);
+      } finally {
+        await staleSvcE2.shutdown().catch(() => undefined);
+        untrackService(staleSvcE2);
+        await closeServer(portBlocker);
+      }
+    } finally {
+      if (unrelatedChild.exitCode === null) unrelatedChild.kill();
     }
 
     console.log('通过：实时归属与在线 IP 缓存去重、本地代理瞬断重试与取消、全重合零源阻断、端口归属 Fail-Closed 恢复与停机零新请求');

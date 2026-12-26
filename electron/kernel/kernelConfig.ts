@@ -24,7 +24,15 @@ export interface SavedChannel {
   ipv4Only?: boolean;
 }
 
-export interface KernelLease { pid: number; executable: string; revision: string; endpoint: MihomoEndpoint; }
+export interface KernelLease { pid: number; executable: string; revision: string; endpoint: MihomoEndpoint; createdMs?: number; }
+
+export type KernelProcessInspection =
+  | { status: 'match'; createdMs: number }
+  | { status: 'exited' }
+  | { status: 'foreign-process'; executablePath: string; commandLine: string }
+  | { status: 'other-kernel-instance'; executablePath: string; commandLine: string; createdMs: number }
+  | { status: 'unreadable'; reason: string }
+  | { status: 'query-failed'; reason: string };
 
 export class PortOwnershipError extends Error {
   constructor(message: string) { super(message); this.name = 'PortOwnershipError'; }
@@ -43,9 +51,56 @@ export function verifyCore(directory: string): string {
   return executable;
 }
 
+export function checkKernelPidAlive(pid: number): 'alive' | 'dead' | 'eperm' {
+  try { process.kill(pid, 0); return 'alive'; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return 'dead';
+    if (code === 'EPERM') return 'eperm';
+    throw error;
+  }
+}
+
 export function isKernelPidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
+}
+
+export function isNamedPipeAbsent(pipePath: string | undefined, timeoutMs = 600): Promise<boolean> {
+  if (typeof pipePath !== 'string' || !pipePath.startsWith('\\\\.\\pipe\\')) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket: net.Socket | null = null;
+    const finish = (absent: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (socket && !socket.destroyed) socket.destroy();
+      resolve(absent);
+    };
+    const timer = setTimeout(() => finish(false), Math.max(100, timeoutMs));
+    timer.unref?.();
+    try {
+      socket = net.connect({ path: pipePath });
+      socket.once('connect', () => finish(false));
+      socket.once('error', (err: NodeJS.ErrnoException) => finish(err.code === 'ENOENT'));
+    } catch (err) {
+      finish((err as NodeJS.ErrnoException)?.code === 'ENOENT');
+    }
+  });
+}
+
+export async function isUnreadableLeaseProvenStale(lease: KernelLease, mihomoPort: number | null): Promise<boolean> {
+  if (!(await isNamedPipeAbsent(lease.endpoint?.pipePath))) return false;
+  if (mihomoPort) {
+    try {
+      const owners = await getLocalPortOwnerPids(mihomoPort);
+      if (owners.includes(lease.pid)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isLoopbackUdpPortBindable(port: number): Promise<boolean> {
@@ -169,20 +224,62 @@ export async function allocateFreeLoopbackPort(excludePorts: Set<number> = new S
   throw new Error('无法为私有内核分配同时支持 TCP 与 UDP 的可用回环端口');
 }
 
-export async function verifyKernelProcessIdentity(directory: string, executable: string, lease: Pick<KernelLease, 'pid' | 'revision'>): Promise<void> {
+export async function inspectKernelProcessIdentity(
+  directory: string,
+  executable: string,
+  lease: Pick<KernelLease, 'pid' | 'revision' | 'createdMs'>
+): Promise<KernelProcessInspection> {
+  if (!Number.isInteger(lease.pid) || lease.pid <= 4) {
+    return { status: 'foreign-process', executablePath: '', commandLine: '' };
+  }
   const { records, queryFailed } = await queryWin32ProcessDetailsBatch([lease.pid]);
-  if (queryFailed) throw new Error('无法读取私有内核进程身份，请检查进程访问权限');
+  if (queryFailed) return { status: 'query-failed', reason: '无法读取私有内核进程身份，请检查进程访问权限' };
   const identity = records.get(lease.pid);
-  if (!identity) throw new Error('私有内核进程已退出');
-  if (!identity.executablePath || !identity.commandLine) throw new Error('无法读取私有内核进程身份，请检查进程访问权限');
+  if (!identity) return { status: 'exited' };
+  if (!identity.executablePath || !identity.commandLine) {
+    return { status: 'unreadable', reason: '无法读取私有内核进程身份，请检查进程访问权限' };
+  }
   const configuration = path.join(directory, lease.revision, 'config.yaml');
   const cmdLower = identity.commandLine.replace(/\//g, '\\').toLowerCase();
-  const rawCfgLower = configuration.replace(/\//g, '\\').toLowerCase(), canonCfgLower = canonicalizeWinFsPathLower(configuration);
-  if (
-    canonicalizeWinFsPathLower(identity.executablePath) !== canonicalizeWinFsPathLower(executable) ||
-    (!cmdLower.includes(rawCfgLower) && (!canonCfgLower || !cmdLower.includes(canonCfgLower)))
-  ) {
-    throw new Error('私有内核进程身份不匹配');
+  const rawCfgLower = configuration.replace(/\//g, '\\').toLowerCase();
+  const canonCfgLower = canonicalizeWinFsPathLower(configuration);
+  const actualExeLower = canonicalizeWinFsPathLower(identity.executablePath);
+  const expectedExeLower = canonicalizeWinFsPathLower(executable);
+  const exeMatches = actualExeLower === expectedExeLower;
+  const cfgMatches = cmdLower.includes(rawCfgLower) || Boolean(canonCfgLower && cmdLower.includes(canonCfgLower));
+  const createdMismatch = Boolean(
+    lease.createdMs && lease.createdMs > 0 && identity.creationTimeMs > 0 && Math.abs(identity.creationTimeMs - lease.createdMs) > 2000
+  );
+  if (exeMatches && cfgMatches && !createdMismatch) {
+    return { status: 'match', createdMs: identity.creationTimeMs };
+  }
+  const rawDirLower = directory.replace(/\//g, '\\').toLowerCase();
+  const canonDirLower = canonicalizeWinFsPathLower(directory);
+  const referencesThisChannel = cmdLower.includes(rawDirLower) || Boolean(canonDirLower && cmdLower.includes(canonDirLower));
+  if (path.basename(actualExeLower) === 'guard-mihomo.exe' && referencesThisChannel) {
+    return {
+      status: 'other-kernel-instance',
+      executablePath: identity.executablePath,
+      commandLine: identity.commandLine,
+      createdMs: identity.creationTimeMs,
+    };
+  }
+  return { status: 'foreign-process', executablePath: identity.executablePath, commandLine: identity.commandLine };
+}
+
+export async function verifyKernelProcessIdentity(
+  directory: string,
+  executable: string,
+  lease: Pick<KernelLease, 'pid' | 'revision' | 'createdMs'>
+): Promise<number> {
+  const res = await inspectKernelProcessIdentity(directory, executable, lease);
+  switch (res.status) {
+    case 'match': return res.createdMs;
+    case 'exited': throw new Error('私有内核进程已退出');
+    case 'query-failed':
+    case 'unreadable': throw new Error(res.reason);
+    case 'foreign-process':
+    case 'other-kernel-instance': throw new Error('私有内核进程身份不匹配');
   }
 }
 
