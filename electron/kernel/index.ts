@@ -5,7 +5,7 @@ export {
   isDualLoopbackPortBindable,
   isLoopbackUdpPortBindable,
   isNamedPipeAbsent,
-  isUnreadableLeaseProvenStale,
+  isPersistedLeaseProvenStale,
   type KernelLease,
   type KernelProcessInspection,
   PortOwnershipError,

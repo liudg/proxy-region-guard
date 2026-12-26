@@ -11,7 +11,7 @@ import { extractSnapshotTransportHosts, isLocalPortListening, MihomoEndpoint, mi
 import { canonicalizeWinFsPathLower, queryWin32ProcessDetailsBatch } from '../system';
 import {
   allocateFreeLoopbackPort, atomicWriteJsonSync, buildMihomoKernelConfig, checkKernelPidAlive, errorText, getEffectiveMihomoPort,
-  getLocalPortOwnerPids, inspectKernelProcessIdentity, isDualLoopbackPortBindable, isKernelPidAlive, isUnreadableLeaseProvenStale,
+  getLocalPortOwnerPids, inspectKernelProcessIdentity, isDualLoopbackPortBindable, isKernelPidAlive, isPersistedLeaseProvenStale,
   KernelLease, NON_CLAUDE_CHANNEL_REJECT_RULES, PortOwnershipError, PortOwnershipLookupError, prepareKernelRevision,
   probeChannelForwarding, resolveKernelIpv4ViaDoh, SavedChannel, validateSavedChannel, verifyCore, verifyKernelProcessIdentity,
 } from './kernelConfig';
@@ -330,15 +330,16 @@ export class PrivateKernel extends EventEmitter {
   private async classifyPersistedLease(
     lease: KernelLease,
     mihomoPort: number | null
-  ): Promise<{ kind: 'stale' } | { kind: 'other-kernel' } | { kind: 'match'; createdMs: number }> {
+  ): Promise<{ kind: 'stale' } | { kind: 'mismatch' } | { kind: 'other-kernel' } | { kind: 'match'; createdMs: number }> {
     if (checkKernelPidAlive(lease.pid) === 'dead') return { kind: 'stale' };
     const inspected = await inspectKernelProcessIdentity(this.directory, lease.executable || this.executable, lease);
     switch (inspected.status) {
       case 'exited':
-      case 'foreign-process':
         return { kind: 'stale' };
+      case 'foreign-process':
+        return (await isPersistedLeaseProvenStale(lease, mihomoPort)) ? { kind: 'stale' } : { kind: 'mismatch' };
       case 'unreadable':
-        if (await isUnreadableLeaseProvenStale(lease, mihomoPort)) return { kind: 'stale' };
+        if (await isPersistedLeaseProvenStale(lease, mihomoPort)) return { kind: 'stale' };
         throw new Error(inspected.reason);
       case 'query-failed':
         throw new Error(inspected.reason);
@@ -358,6 +359,8 @@ export class PrivateKernel extends EventEmitter {
       const verdict = await this.classifyPersistedLease(lease, mihomoPort);
       if (verdict.kind === 'stale') {
         fs.rmSync(leasePath, { force: true });
+      } else if (verdict.kind === 'mismatch') {
+        throw new Error('私有内核进程身份不匹配');
       } else if (verdict.kind === 'other-kernel') {
         const versionDiff = !this.saved || lease.revision !== this.saved.revision || canonicalizeWinFsPathLower(lease.executable) !== canonicalizeWinFsPathLower(this.executable);
         throw new Error(versionDiff ? '已有私有内核与保存的配置版本不一致' : '私有内核进程身份不匹配');
@@ -409,7 +412,7 @@ export class PrivateKernel extends EventEmitter {
       if (Number.isInteger(lease.pid) && lease.pid > 0 && lease.revision === pending.revision) {
         const pendingPort = getEffectiveMihomoPort(pending);
         const verdict = await this.classifyPersistedLease(lease, pendingPort);
-        if (verdict.kind === 'other-kernel') {
+        if (verdict.kind === 'mismatch' || verdict.kind === 'other-kernel') {
           throw new Error('私有内核进程身份不匹配');
         }
         if (verdict.kind === 'match') {

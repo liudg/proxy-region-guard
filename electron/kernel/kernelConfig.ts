@@ -90,7 +90,7 @@ export function isNamedPipeAbsent(pipePath: string | undefined, timeoutMs = 600)
   });
 }
 
-export async function isUnreadableLeaseProvenStale(lease: KernelLease, mihomoPort: number | null): Promise<boolean> {
+export async function isPersistedLeaseProvenStale(lease: KernelLease, mihomoPort: number | null): Promise<boolean> {
   if (!(await isNamedPipeAbsent(lease.endpoint?.pipePath))) return false;
   if (mihomoPort) {
     try {
